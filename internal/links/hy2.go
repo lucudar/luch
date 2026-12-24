@@ -156,7 +156,11 @@ func hy2URI(raw string) model.Server {
 		}
 	}
 	if v := q.Get("ech"); v != "" {
-		if panelInlineECH(v) {
+		if tls["allowInsecure"] == true {
+			// Without a pin or explicit VCN, the narrow insecure adapter
+			// cannot preserve ECH. Keep the offending field named.
+			fail("ech")
+		} else if panelInlineECH(v) {
 			tls["echConfigList"] = v
 		} else {
 			fail("ech")
@@ -175,6 +179,10 @@ func hy2URI(raw string) model.Server {
 				if errMin != nil || minimum < 1 || minimum > 2048 {
 					fail("minPacketSize")
 				} else if errMax != nil || maximum < minimum || maximum > 2048 {
+					fail("maxPacketSize")
+				} else if tls["allowInsecure"] == true {
+					// The sing-box insecure adapter has no representation
+					// for this Xray Gecko packet-size bound.
 					fail("maxPacketSize")
 				} else {
 					settings["packetSize"] = strconv.Itoa(minimum) + "-" + strconv.Itoa(maximum)

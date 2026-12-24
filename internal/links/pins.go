@@ -54,38 +54,30 @@ func xrayPinMetadata(s model.Server) model.Server {
 	} else if changed {
 		s.Outbound = marshal(o)
 	}
-	tls := mapping(mapping(o["streamSettings"])["tlsSettings"])
+	hasName, hasPin := false, false
+	for _, tls := range nativeXrayTLSSettings(o) {
+		hasName = hasName || nativeTLSString(tls, "verifyPeerCertByName")
+		hasPin = hasPin || nativeTLSString(tls, "pinnedPeerCertSha256")
+	}
 	// The pinned core accepts a matching leaf before checking its name.
 	// An explicit additional name restriction must not silently disappear.
-	normalizeNames := func(out object) (changed, conflict bool) {
+	normalizeTrust := func(out object) (changed, conflict bool) {
 		// encoding/json's native struct decoder accepts case variants.
 		// Scan every matching TLS container rather than miss a restriction
 		// because our intermediate representation is an untyped map.
-		for streamKey, streamValue := range out {
-			if !strings.EqualFold(streamKey, "streamSettings") {
+		for _, t := range nativeXrayTLSSettings(out) {
+			name := nativeTLSString(t, "verifyPeerCertByName")
+			pin := nativeTLSString(t, "pinnedPeerCertSha256")
+			if name && pin {
+				return changed, true
+			}
+			if !name && !pin {
 				continue
 			}
-			for tlsKey, tlsValue := range mapping(streamValue) {
-				if !strings.EqualFold(tlsKey, "tlsSettings") {
-					continue
-				}
-				t := mapping(tlsValue)
-				hasName, hasPin := false, false
-				for key, value := range t {
-					hasName = hasName || strings.EqualFold(key, "verifyPeerCertByName") && str(value) != ""
-					hasPin = hasPin || strings.EqualFold(key, "pinnedPeerCertSha256") && str(value) != ""
-				}
-				if !hasName {
-					continue
-				}
-				if hasPin {
-					return changed, true
-				}
-				for key, value := range t {
-					if strings.EqualFold(key, "allowInsecure") && value == true {
-						delete(t, key)
-						changed = true
-					}
+			for key, value := range t {
+				if strings.EqualFold(key, "allowInsecure") && value == true {
+					delete(t, key)
+					changed = true
 				}
 			}
 		}
@@ -97,12 +89,12 @@ func xrayPinMetadata(s model.Server) model.Server {
 		}
 		return s
 	}
-	if changed, conflict := normalizeNames(o); conflict {
+	if changed, conflict := normalizeTrust(o); conflict {
 		return failNames()
 	} else if changed {
 		s.Outbound = marshal(o)
 	}
-	if str(tls["verifyPeerCertByName"]) != "" {
+	if hasName {
 		s.Security = "tls"
 		const note = "Имя сертификата проверяется по verifyPeerCertByName вместе с CA; insecure не отменяет эту проверку"
 		found := false
@@ -118,17 +110,37 @@ func xrayPinMetadata(s model.Server) model.Server {
 		if json.Unmarshal(s.FullConfig, &full) == nil {
 			changed := false
 			if outbounds, ok := full["outbounds"].([]any); ok {
+				selected := false
 				for _, item := range outbounds {
-					modified, badKey := nativeXrayPanelAliases(mapping(item))
+					out := mapping(item)
+					protocol := str(out["protocol"])
+					isSelected := !selected && protocol != "freedom" && protocol != "blackhole" && protocol != "dns"
+					selected = selected || isSelected
+					modified, badKey := nativeXrayPanelAliases(out)
 					if badKey != "" {
 						return failAlias(badKey)
 					}
 					changed = changed || modified
-					modified, conflict := normalizeNames(mapping(item))
+					modified, conflict := normalizeTrust(out)
 					if conflict {
 						return failNames()
 					}
 					changed = changed || modified
+					if isSelected {
+						// Parse handles this peer's remaining insecure flag
+						// through the existing narrow whole-config fallback.
+						continue
+					}
+					// Check every actual detour before the selected peer's
+					// no-pin return. Unconstrained insecure must not be
+					// stripped or advertised as executable on pinned Xray.
+					for _, tls := range nativeXrayTLSSettings(out) {
+						for key, value := range tls {
+							if strings.EqualFold(key, "allowInsecure") && value == true && s.Unsupported == "" {
+								s.Unsupported = "Полный конфиг содержит TLS без проверки, который нельзя перенести в sing-box"
+							}
+						}
+					}
 				}
 			}
 			if changed {
@@ -136,7 +148,7 @@ func xrayPinMetadata(s model.Server) model.Server {
 			}
 		}
 	}
-	if str(tls["pinnedPeerCertSha256"]) == "" {
+	if !hasPin {
 		return s
 	}
 	s.Security = "tls-pin"
@@ -148,35 +160,32 @@ func xrayPinMetadata(s model.Server) model.Server {
 	if !found {
 		s.Notes = append(s.Notes, note)
 	}
-	// A provider's allowInsecure cannot override an explicit pin. The pinned
-	// core removed that obsolete switch; the full-certificate pin stays intact.
-	if tls["allowInsecure"] == true {
-		delete(tls, "allowInsecure")
-		s.Outbound = marshal(o)
-	}
-	if len(s.FullConfig) > 0 {
-		var full object
-		if json.Unmarshal(s.FullConfig, &full) == nil {
-			changed := false
-			if outbounds, ok := full["outbounds"].([]any); ok {
-				for _, item := range outbounds {
-					tls := mapping(mapping(mapping(item)["streamSettings"])["tlsSettings"])
-					if tls["allowInsecure"] == true {
-						if str(tls["pinnedPeerCertSha256"]) == "" {
-							s.Unsupported = "Полный конфиг содержит TLS без проверки, который нельзя перенести в sing-box"
-						} else {
-							delete(tls, "allowInsecure")
-							changed = true
-						}
-					}
+	return s
+}
+
+// Match the native core's case-insensitive JSON decoder, but inspect only
+// actual TLS schema containers (never arbitrary payloads or headers).
+func nativeXrayTLSSettings(out object) []object {
+	var result []object
+	for key, value := range out {
+		if strings.EqualFold(key, "streamSettings") {
+			for key, value := range mapping(value) {
+				if strings.EqualFold(key, "tlsSettings") {
+					result = append(result, mapping(value))
 				}
-			}
-			if changed {
-				s.FullConfig = marshal(full)
 			}
 		}
 	}
-	return s
+	return result
+}
+
+func nativeTLSString(tls object, field string) bool {
+	for key, value := range tls {
+		if strings.EqualFold(key, field) && str(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // URI aliases are not native Xray JSON fields: the core ignores them. Reject
