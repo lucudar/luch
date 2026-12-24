@@ -149,7 +149,8 @@ type wfpGuard struct {
 	mu       sync.Mutex
 	engine   windows.Handle
 	sublayer windows.GUID
-	ids      []uint64
+	ids      []uint64 // the kill switch filters (Block/Unblock)
+	dnsIDs   []uint64 // permitTunDNS, for the whole session
 	paths    []string
 	tunName  string
 	tunLocal []netip.Prefix
@@ -172,9 +173,76 @@ func newWFPGuard(paths []string, tunName string, tunLocal []netip.Prefix) (*wfpG
 		_ = g.close()
 		return nil, e
 	}
+	if e = g.permitTunDNS(); e != nil {
+		_ = g.close()
+		return nil, e
+	}
 	return g, nil
 }
+
+// permitTunDNS: DNS (ports 53 and 853) from the TUN's own addresses gets a hard permit for
+// the whole session, kill switch or not. Xray's "block 53" (autoSystemWfpBlockLeak=dns, its
+// own sublayer) permits traffic "through the TUN" only when both the local and the next-hop
+// interface are the TUN; when Windows authorizes a flow again after any change of WFP policy
+// (a firewall rule, another program's filters, our kill switch), the answer coming in does
+// not match that permit and is dropped: windows-check 51676411920 showed "Xray TUN: block 53"
+// dropping TUN DNS answers (direction IN, reauthReason 1) while our filters permitted them.
+// A hard permit (FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT) in our sublayer, which is created
+// before the core's, keeps lower sublayers from overriding it. It only matches connections
+// whose local address is the TUN's, so DNS outside the TUN stays blocked as before.
+func (g *wfpGuard) permitTunDNS() error {
+	if len(g.tunLocal) == 0 {
+		return nil
+	}
+	if e := wfpCall(wfpBegin, uintptr(g.engine), 0); e != nil {
+		return e
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = wfpCall(wfpAbort, uintptr(g.engine))
+		}
+	}()
+	for i, layer := range wfpLayers {
+		for _, prefix := range g.tunLocal {
+			if prefix.Addr().Is4() != (i < 2) {
+				continue
+			}
+			v, root := addrMask(prefix)
+			// Conditions on the same field match when any of them does: port 53 or 853.
+			cond := []wfpCondition{{Field: fieldLocalAddr, Value: v},
+				{Field: fieldRemotePort, Value: wfpValue{Type: 2, Value: 53}},
+				{Field: fieldRemotePort, Value: wfpValue{Type: 2, Value: 853}}}
+			id, e := g.addFilter(layer, wfpPermit, wfpFlagClearActionRight, 1000, "Luch: DNS through the TUN", cond, root)
+			if e != nil {
+				return e
+			}
+			g.dnsIDs = append(g.dnsIDs, id)
+		}
+	}
+	if e := wfpCall(wfpCommit, uintptr(g.engine)); e != nil {
+		g.dnsIDs = nil
+		return e
+	}
+	committed = true
+	return nil
+}
 func (g *wfpGuard) add(layer windows.GUID, action uint32, conditions []wfpCondition, roots ...any) error {
+	weight := uint64(100)
+	if action == wfpBlock {
+		weight = 1
+	}
+	id, e := g.addFilter(layer, action, 0, weight, "Luch kill switch", conditions, roots...)
+	if e == nil {
+		g.ids = append(g.ids, id)
+	}
+	return e
+}
+
+// FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT: a hard permit, lower sublayers cannot override it.
+const wfpFlagClearActionRight = 0x8
+
+func (g *wfpGuard) addFilter(layer windows.GUID, action, flags uint32, weightV uint64, display string, conditions []wfpCondition, roots ...any) (uint64, error) {
 	// FWP_VALUE0 stores pointers as union bits. Pin those Go allocations so
 	// stack growth or GC cannot invalidate the uintptr while the native call runs.
 	var pins runtime.Pinner
@@ -182,13 +250,10 @@ func (g *wfpGuard) add(layer windows.GUID, action uint32, conditions []wfpCondit
 	for _, root := range roots {
 		pins.Pin(root)
 	}
-	name, _ := windows.UTF16PtrFromString("Luch kill switch")
-	weight := uint64(100)
+	name, _ := windows.UTF16PtrFromString(display)
+	weight := weightV
 	pins.Pin(&weight)
-	if action == wfpBlock {
-		weight = 1
-	}
-	f := wfpFilter{Display: wfpDisplay{Name: name}, Layer: layer, Sublayer: g.sublayer, Weight: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&weight))}, Count: uint32(len(conditions)), Action: wfpAction{Type: action}}
+	f := wfpFilter{Display: wfpDisplay{Name: name}, Flags: flags, Layer: layer, Sublayer: g.sublayer, Weight: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&weight))}, Count: uint32(len(conditions)), Action: wfpAction{Type: action}}
 	if len(conditions) > 0 {
 		f.Conditions = &conditions[0]
 	}
@@ -197,10 +262,7 @@ func (g *wfpGuard) add(layer windows.GUID, action uint32, conditions []wfpCondit
 	runtime.KeepAlive(weight)
 	runtime.KeepAlive(conditions)
 	runtime.KeepAlive(roots)
-	if e == nil {
-		g.ids = append(g.ids, id)
-	}
-	return e
+	return id, e
 }
 func (g *wfpGuard) Block() error {
 	g.mu.Lock()
@@ -353,6 +415,7 @@ func (g *wfpGuard) close() error {
 	if e == nil {
 		g.engine = 0
 		g.ids = nil
+		g.dnsIDs = nil
 		g.blocked = false
 	}
 	return e
