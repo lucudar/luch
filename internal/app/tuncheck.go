@@ -152,9 +152,18 @@ func (p tunProbe) run(ctx context.Context, timeout time.Duration) (err error) {
 				return last
 			}
 			return errors.New("нет ответа")
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(pollWait(seen)):
 		}
 	}
+}
+
+// pollWait: Wintun's adapter appears a few hundred ms after the core starts; it is looked
+// for every 50 ms (a 300 ms step cost ~250 ms per connect), failed rounds wait 300 ms.
+func pollWait(seen bool) time.Duration {
+	if seen {
+		return 300 * time.Millisecond
+	}
+	return 50 * time.Millisecond
 }
 
 func (p tunProbe) once(ctx context.Context, t tunTarget, tl *tunTimeline) error {
