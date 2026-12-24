@@ -36,7 +36,7 @@ func Default() []Site {
 		{"ChatGPT", "chatgpt.com", "https://chatgpt.com/"},
 		{"Google", "www.google.com", "https://www.google.com/"},
 		{"Википедия", "ru.wikipedia.org", "https://ru.wikipedia.org/"},
-		{"Контроль", "example.com", "https://example.com/"},
+		{"Обычный сайт", "example.com", "https://example.com/"}, // control: fails only when nothing gets through
 	}
 }
 

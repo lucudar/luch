@@ -95,5 +95,6 @@ Luch 0.3.0 — клиент VPN-подписок для Windows 10/11 (x64), п�
 
 ЛИЦЕНЗИИ
 core\LICENSE — Xray-core (MPL-2.0), core\LICENSE-Wintun — Wintun (WireGuard LLC),
-core\LICENSE-sing-box — sing-box (GPL-3.0). sing-box работает отдельной программой,
+core\LICENSE-sing-box и полный текст лицензии core\GPL-3.0.txt —
+sing-box (GPL-3.0). sing-box работает отдельной программой,
 её код в Luch не входит. Исходный код именно этой версии sing-box: см. core\SOURCE-sing-box.txt.

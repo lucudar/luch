@@ -49,7 +49,7 @@ await p.getByRole('button', { name: 'Подключить' }).click();
 await p.getByRole('heading', { name: 'Подключено' }).waitFor({ timeout: 15000 });
 if ((await state()) !== 'on') throw new Error('state not on');
 await p.getByRole('button', { name: 'Проверить сайты' }).click();
-await p.getByText(/Не открываются: ChatGPT|Все сайты открываются/).waitFor({ timeout: 5000 });
+await p.getByText(/Открываются \d+ из \d+|Все сайты открываются/).waitFor({ timeout: 5000 });
 ok('site check through the current server');
 
 await nav('servers');

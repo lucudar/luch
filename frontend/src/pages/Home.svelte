@@ -17,6 +17,7 @@
   const blocked = $derived(!!st.netBlocked);
   const busy = $derived(s === 'connecting' || s === 'switching');
   const failed = $derived(s === 'error' || blocked);
+  const showSites = $derived(s === 'on' && (app.sites.length > 0 || app.busy.sites));
   const idx = $derived(stepIndex(st.step));
   const sub = $derived(app.currentSub);
   const exp = $derived(sub ? expiry(sub.expiresAt, now) : null);
@@ -95,7 +96,7 @@
     </section>
   {/if}
 
-  <div class="center">
+  <div class="center" class:compact={showSites}>
     {#if asking}
     <div class="ask" role="region" aria-labelledby="ask-t">
       <span class="ask-ic" class:bad={!!app.adminError}><Icon name="shield" size={30} /></span>
@@ -175,7 +176,7 @@
     {#if s === 'switching'}<button class="link" onclick={() => app.go('servers')}>Выбрать сервер вручную</button>{/if}
     {/if}
 
-    {#if s === 'on' && (app.sites.length || app.busy.sites)}
+    {#if showSites}
       <div class="sites" aria-live="polite">
         {#if app.busy.sites && !app.sites.length}
           <p class="s-sum faint">Проверяем сайты через текущий сервер…</p>
@@ -201,7 +202,6 @@
       <button class="q-btn" onclick={() => app.checkSites()} disabled={app.busy.sites} title="Открываются ли YouTube, Discord, Telegram и другие через текущий сервер">
         <span class="ic" class:spinning={app.busy.sites}><Icon name={app.busy.sites ? 'refresh' : 'globe'} size={14} /></span>{app.sites.length ? 'Проверить снова' : 'Проверить сайты'}
       </button>
-      <i class="sep"></i>
     {/if}
     {#if sub}
       <button class="q-sub" onclick={() => app.go('servers')}>
@@ -219,7 +219,14 @@
 
 <style>
   .home { height: 100%; display: flex; flex-direction: column; padding: 12px 28px 12px; overflow-y: auto; }
-  .center { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 12px 0 8px; min-height: 0; }
+  /* safe center: when the content is taller than the window it starts at the top instead of being cut off there */
+  .center { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: safe center; text-align: center; padding: 12px 0 8px; min-height: 0; }
+  /* with the site chips shown the hero shrinks so everything fits the default window without scrolling */
+  .center.compact .power { --d: 120px; }
+  .center.compact .power[data-s='on'] { box-shadow: 0 0 0 9px var(--accent-soft), 0 14px 44px color-mix(in srgb, var(--accent), transparent 66%); }
+  .center.compact h1 { margin-top: 22px; font-size: 26px; }
+  .center.compact .pill { margin-top: 16px; height: 42px; }
+  .center.compact .sites { margin-top: 14px; }
 
   .banner { flex: none; display: flex; align-items: center; gap: 14px; margin: 4px auto 0; width: 100%; max-width: 860px; padding: 14px 14px 14px 16px; border-radius: var(--r-md); background: var(--bad); color: #fff; }
   :global([data-theme='dark']) .banner { background: color-mix(in srgb, var(--bad), #000 52%); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad), transparent 60%); }
@@ -288,11 +295,10 @@
   .failed .pill { margin-top: 18px; height: 40px; }
   .link { margin-top: 10px; }
 
-  .quiet { flex: none; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 2px 14px; min-height: 28px; white-space: nowrap; font-size: var(--t-xs); color: var(--text-2); }
+  .quiet { flex: none; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 2px 18px; min-height: 28px; white-space: nowrap; font-size: var(--t-xs); color: var(--text-2); }
   .quiet > span, .q-sub span { display: inline-flex; align-items: center; gap: 4px; }
   .q-sub { display: inline-flex; gap: 5px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; padding: 4px 6px; border-radius: var(--r-pill); }
   .q-sub:hover { color: var(--text); }
-  .sep { width: 3px; height: 3px; border-radius: 50%; background: var(--text-3); opacity: .6; }
   .warn { color: var(--warn); }
   .spinning { display: inline-flex; animation: spin 1s linear infinite; }
 
@@ -307,7 +313,7 @@
   .q-btn:hover { color: var(--text); background: var(--state-hover); }
   .sites { margin-top: 18px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
   .s-sum { margin: 0; font-size: var(--t-sm); color: var(--text-2); }
-  .sites ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; max-width: 560px; }
+  .sites ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; max-width: 640px; }
   .sites li { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--r-pill); background: var(--surface); font-size: var(--t-xs); color: var(--text); }
   :global([data-theme='light']) .sites li { box-shadow: 0 0 0 1px var(--line); }
   .sites li i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }

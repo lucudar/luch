@@ -14,7 +14,7 @@ const shots = [
   ['02-home-off', 'mock=off'],
   ['03-home-connecting', 'mock=connecting'],
   ['04-home-on', 'mock=on'],
-  ['04b-home-sites', 'mock=on', async (p) => { await p.getByRole('button', { name: 'Проверить сайты' }).click(); await p.getByText(/Не открываются|Все сайты/).waitFor(); }],
+  ['04b-home-sites', 'mock=on', async (p) => { await p.getByRole('button', { name: 'Проверить сайты' }).click(); await p.getByText(/Открываются \d|Все сайты|сайты не открываются/).waitFor(); }],
   ['05-home-switching', 'mock=switching'],
   ['06-home-error-traffic', 'mock=error&step=check'],
   ['07-home-tun-need-admin', 'mock=needadmin&mode=tun'],

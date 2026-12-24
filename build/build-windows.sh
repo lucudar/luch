@@ -49,7 +49,12 @@ GOT=$(sha256sum "$STAGE/sb.zip" | cut -d' ' -f1)
 unzip -q -o "$STAGE/sb.zip" -d "$STAGE/sb"
 cp "$STAGE/sb/sing-box-$SB_VERSION-windows-amd64/sing-box.exe" "$PKG/core/"
 cp "$STAGE/sb/sing-box-$SB_VERSION-windows-amd64/LICENSE" "$PKG/core/LICENSE-sing-box"
-printf 'sing-box %s (GPL-3.0), официальная сборка без изменений.\r\nИсходный код этой версии: https://github.com/SagerNet/sing-box/tree/v%s\r\nАрхив исходников: https://github.com/SagerNet/sing-box/archive/refs/tags/v%s.tar.gz\r\nSHA-256 архива сборки: %s\r\n' "$SB_VERSION" "$SB_VERSION" "$SB_VERSION" "$SB_SHA256" > "$PKG/core/SOURCE-sing-box.txt"
+# The sing-box LICENSE is only a short GPL notice; GPL-3.0 requires the full text alongside the binary.
+GPL_SHA256=3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
+GOT=$(sha256sum build/windows/licenses/GPL-3.0.txt | cut -d' ' -f1)
+[ "$GOT" = "$GPL_SHA256" ] || { echo "GPL-3.0.txt checksum mismatch: $GOT"; exit 1; }
+cp build/windows/licenses/GPL-3.0.txt "$PKG/core/GPL-3.0.txt"
+printf 'sing-box %s (GPL-3.0), официальная сборка без изменений.\r\nИсходный код этой версии: https://github.com/SagerNet/sing-box/tree/v%s\r\nАрхив исходников: https://github.com/SagerNet/sing-box/archive/refs/tags/v%s.tar.gz\r\nSHA-256 архива сборки: %s\r\nПолный текст лицензии GPL-3.0: GPL-3.0.txt в этой папке.\r\n' "$SB_VERSION" "$SB_VERSION" "$SB_VERSION" "$SB_SHA256" > "$PKG/core/SOURCE-sing-box.txt"
 
 cp build/windows/README-RU.txt "$PKG/README-RU.txt"
 

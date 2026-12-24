@@ -33,7 +33,7 @@ page.on('websocket', (ws) => ws.on('framereceived', (f) => {
   const m = /"name"\s*:\s*"([a-z]+)"/.exec(String(f.payload));
   if (m) events[m[1]] = (events[m[1]] || 0) + 1;
 }));
-const shot = async (name) => { await page.waitForTimeout(400); await page.screenshot({ path: `${out}/${name}.png` }); note(`shot ${name}`); };
+const shot = async (name) => { await page.mouse.move(2, 2); await page.waitForTimeout(400); await page.screenshot({ path: `${out}/${name}.png` }); note(`shot ${name}`); };
 // State word of the sidebar (data-word is set on every page, also where the word is hidden).
 const railText = async () => (await page.locator('.side').getAttribute('data-word')) || '';
 const waitRail = async (re, ms = 90000) => {

@@ -33,10 +33,11 @@ export const siteStateLabel: Record<SiteCheck['state'], string> = {
   ok: 'Открывается', slow: 'Медленно', blocked: 'Не открывается', down: 'Не отвечает',
 };
 
-/** One line for the Home screen after a site check. */
+/** One line above the per-site chips on Home: a count, not the names (the chips show them). */
 export function siteSummary(list: SiteCheck[]): string {
   if (!list.length) return '';
-  const bad = list.filter((x) => x.state === 'blocked' || x.state === 'down');
-  if (!bad.length) return list.some((x) => x.state === 'slow') ? 'Все сайты открываются, часть медленно' : 'Все сайты открываются';
-  return `Не открываются: ${bad.map((x) => x.name).join(', ')}`;
+  const bad = list.filter((x) => x.state === 'blocked' || x.state === 'down').length;
+  if (!bad) return list.some((x) => x.state === 'slow') ? 'Все сайты открываются, часть медленно' : 'Все сайты открываются';
+  if (bad === list.length) return 'Через этот сервер сайты не открываются';
+  return `Открываются ${list.length - bad} из ${list.length}`;
 }

@@ -25,7 +25,7 @@ page.on('response', async (r) => {
   let body = ''; try { body = await r.text(); } catch {}
   calls.push({ url: r.url().replace(BASE, '/'), request: ((pd) => pd.slice(0, pd.includes('SaveSettings') ? 4000 : 300))(r.request().postData() || ''), status: r.status(), response: body.slice(0, 500) });
 });
-const shot = async (n) => { await page.waitForTimeout(400); await page.screenshot({ path: `${out}/${n}.png` }); note(`shot ${n}`); };
+const shot = async (n) => { await page.mouse.move(2, 2); await page.waitForTimeout(400); await page.screenshot({ path: `${out}/${n}.png` }); note(`shot ${n}`); };
 const nav = (id) => page.locator(`.side [data-nav="${id}"]`).click();
 const control = async (q) => (await fetch(`${CONTROL}/${q}`)).text();
 const main = () => page.locator('.main').innerText();

@@ -23,5 +23,7 @@ test('site check summary', () => {
   const S = (name: string, state: any) => ({ name, host: '', state, ms: 0, reason: '' });
   assert.equal(siteSummary([S('YouTube', 'ok')]), 'Все сайты открываются');
   assert.equal(siteSummary([S('YouTube', 'ok'), S('X', 'slow')]), 'Все сайты открываются, часть медленно');
-  assert.equal(siteSummary([S('YouTube', 'ok'), S('Discord', 'blocked'), S('X', 'down')]), 'Не открываются: Discord, X');
+  assert.equal(siteSummary([S('YouTube', 'ok'), S('Discord', 'blocked'), S('X', 'down')]), 'Открываются 1 из 3');
+  assert.equal(siteSummary([S('Discord', 'blocked'), S('X', 'down')]), 'Через этот сервер сайты не открываются');
+  assert.equal(siteSummary([]), '');
 });
