@@ -42,10 +42,13 @@ var (
 	benchSecs     = flag.Duration("bench-transfer", 8*time.Second, "bench: length of one transfer")
 )
 
-// fakeIP is where test programs connect in TUN and proxy modes: a TEST-NET address the test
-// server redirects to the local download server, so the path is client -> core -> server
-// -> download server, and the destination is not local (local addresses never enter a TUN).
-const fakeIP = "198.51.100.10"
+// fakeIP is where test programs connect in TUN and proxy modes: an address the test server
+// redirects to the local download server, so the path is client -> core -> server ->
+// download server, and the destination is not local (local addresses never enter a TUN).
+// Not a TEST-NET address: geoip:private holds those, so the client's routing sent them
+// direct and run 51656222110 measured nothing through a server. The redirect on the test
+// server keeps every packet on the runner.
+const fakeIP = "1.2.3.4"
 
 type benchRow struct {
 	Label  string  `json:"label"`
@@ -722,7 +725,7 @@ func startSingFront(stack string, socks int) (func(), error) {
 	_ = os.MkdirAll(dir, 0o755)
 	cfg := map[string]any{
 		"log": map[string]any{"level": "warn", "output": filepath.Join(dir, "sb.log")},
-		"dns": map[string]any{"servers": []any{map[string]any{"type": "udp", "tag": "remote", "server": "1.1.1.1", "detour": "xray"}}, "final": "remote"},
+		"dns": map[string]any{"servers": []any{map[string]any{"type": "tcp", "tag": "remote", "server": "1.1.1.1", "detour": "xray"}}, "final": "remote"},
 		"inbounds": []any{map[string]any{"type": "tun", "tag": "tun-in", "interface_name": tunName, "address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
 			"mtu": 9000, "auto_route": true, "strict_route": true, "stack": stack}},
 		"outbounds": []any{
