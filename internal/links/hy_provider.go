@@ -236,7 +236,7 @@ func normalizeHysteriaParams(q url.Values, hy2 bool) (notes []string, badKey str
 			if decoded, err := hex.DecodeString(value); err == nil && len(decoded) == 32 {
 				return notes, key
 			}
-		case "congestioncontrol":
+		case "congestioncontrol", "congestion":
 			if value != "bbr" {
 				return notes, key
 			}
@@ -268,6 +268,15 @@ func normalizeHysteriaParams(q url.Values, hy2 bool) (notes []string, badKey str
 	for _, key := range []string{"pinSHA256", "pin-sha256", "pcs"} {
 		if value := q.Get(key); value != "" {
 			pin, ok := certificatePin(value)
+			// pcs keeps its historical single full-leaf-pin contract.
+			// The panel's pinSHA256 field may be a comma-separated list.
+			if hy2 {
+				// Keep pcs single-valued, but compare aliases using the
+				// shared canonical full-certificate hex set.
+				if key != "pcs" || ok {
+					pin, ok = certificatePins(value)
+				}
+			}
 			if !ok || canonical != "" && canonical != pin || !hy2 && key == "pcs" {
 				return notes, key
 			}

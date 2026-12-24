@@ -104,7 +104,7 @@ func TestHysteriaPCSFormatsAndConflicts(t *testing.T) {
 			{url.Values{"pcs": {"private-bad-value"}}, "pcs"},
 			{url.Values{"pinSHA256": {pin}, "pin-sha256": {other}}, "pin-sha256"},
 			{url.Values{"ech": {"private-bad-value"}}, "ech"},
-			{url.Values{"vcn": {"private-bad-value"}}, "vcn"},
+			{url.Values{"vcn": {"private-bad-value/"}}, "vcn"},
 			{url.Values{"disable_sni": {"true"}}, "disable_sni"},
 			{url.Values{"enable_tls": {"false"}}, "enable_tls"},
 			{url.Values{"udp": {"0"}}, "udp"},

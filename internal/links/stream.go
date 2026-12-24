@@ -3,6 +3,7 @@ package links
 import (
 	"encoding/json"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -39,7 +40,11 @@ func withStream(s model.Server, settings object, q url.Values) model.Server {
 		}
 		if s.Security == "tls" {
 			if invalidTLSBoolean(q.Get("allowInsecure")) || invalidTLSBoolean(q.Get("insecure")) {
-				s.Unsupported = "Некорректный параметр проверки TLS"
+				key := "insecure"
+				if invalidTLSBoolean(q.Get("allowInsecure")) {
+					key = "allowInsecure"
+				}
+				s.Unsupported = parameterReason(key, "некорректное логическое значение TLS")
 			}
 			if yes(first(q.Get("allowInsecure"), q.Get("insecure"))) {
 				tls["allowInsecure"] = true
@@ -123,24 +128,44 @@ func withStream(s model.Server, settings object, q url.Values) model.Server {
 	if s.Protocol == "vless" && q.Get("flow") != "" && q.Get("flow") != "xtls-rprx-vision" && q.Get("flow") != "xtls-rprx-vision-udp443" {
 		s.Unsupported = "Режим VLESS flow не поддерживается"
 	}
-	// Do not silently discard options that would materially change security or
-	// routing. Full Xray JSON remains available for advanced settings.
-	for _, key := range []string{"ech", "pqv", "pcs", "vcn", "fm", "fragmentPackets", "fragmentLength", "fragmentInterval", "sockopt", "mux", "sit", "sil"} {
-		if q.Get(key) != "" {
-			s.Unsupported = "Расширенные параметры ссылки требуют полного JSON-конфига Xray"
+	// Apply explicit panel trust constraints before Parse considers the
+	// obsolete allowInsecure fallback. A rejected constraint must not migrate
+	// to an insecure adapter, nor lose its named diagnostic.
+	for _, reason := range panelStreamTLS(s.Security, stream, q) {
+		if s.Unsupported == "" {
+			s.Unsupported = reason
+		} else {
+			s.Notes = append(s.Notes, reason)
 		}
 	}
-	for key, values := range q {
+	// Deterministic, value-free diagnostics. Inspect every occurrence: an
+	// empty first value must not hide a later unknown security extension.
+	keys := make([]string, 0, len(q))
+	for key := range q {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		switch key {
 		case "type", "security", "sni", "peer", "serverName", "fp", "alpn", "allowInsecure", "insecure",
 			"pbk", "sid", "spx", "headerType", "path", "host", "serviceName", "authority", "mode",
-			"multiMode", "extra", "auth", "encryption", "flow", "remarks":
-		default:
-			if len(values) != 0 && values[0] != "" {
-				s.Unsupported = "Неизвестные или расширенные параметры ссылки требуют полного JSON-конфига Xray"
+			"multiMode", "extra", "auth", "encryption", "flow", "remarks", "ech", "pqv", "pcs", "vcn":
+			continue
+		}
+		for _, value := range q[key] {
+			if value == "" {
+				continue
 			}
+			reason := parameterReason(key, "неизвестное или расширенное управление требует полного JSON-конфига Xray")
+			if s.Unsupported == "" {
+				s.Unsupported = reason
+			} else {
+				s.Notes = append(s.Notes, reason)
+			}
+			break
 		}
 	}
+
 	s.Outbound = marshal(out)
 	return s
 }

@@ -18,7 +18,9 @@ func insecureFallback(s model.Server) model.Server {
 		return s
 	}
 	if s.Unsupported != "" {
-		return reject()
+		// A prior named validation failure is authoritative. Do not hide
+		// its parameter or attempt to migrate an already rejected peer.
+		return s
 	}
 	if len(s.FullConfig) > 0 {
 		if !singleXrayProxy(s.FullConfig) {

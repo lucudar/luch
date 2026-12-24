@@ -1,8 +1,6 @@
 package links
 
 import (
-	"encoding/base64"
-	"encoding/hex"
 	"net/url"
 	"strconv"
 	"strings"
@@ -48,7 +46,7 @@ func hy2URI(raw string) model.Server {
 	u.RawQuery = q.Encode()
 	raw = u.String()
 	allowed := map[string]bool{}
-	for _, key := range []string{"security", "fp", "sni", "peer", "serverName", "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify", "alpn", "pinSHA256", "pin-sha256", "obfs", "obfs-password", "mport", "ports", "hopInterval", "hop-interval", "remarks", "up", "down", "upmbps", "downmbps", "up_mbps", "down_mbps"} {
+	for _, key := range []string{"security", "fp", "sni", "peer", "serverName", "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify", "alpn", "pinSHA256", "pin-sha256", "vcn", "ech", "obfs", "obfs-password", "minPacketSize", "maxPacketSize", "mport", "ports", "hopInterval", "hop-interval", "remarks", "up", "down", "upmbps", "downmbps", "up_mbps", "down_mbps"} {
 		allowed[key] = true
 	}
 	known := map[string]bool{}
@@ -66,7 +64,17 @@ func hy2URI(raw string) model.Server {
 	u.RawQuery = q.Encode()
 	raw = u.String()
 	for key := range q {
-		if !allowed[key] || key == "obfs" && q.Get(key) != "" && q.Get(key) != "salamander" {
+		// Preserve the existing native sing-box Gecko-defaults path.
+		// Explicit panel packet bounds use the proven Xray mapping below.
+		geckoDefaults := key == "obfs" && q.Get(key) == "gecko" && q.Get("minPacketSize") == "" && q.Get("maxPacketSize") == ""
+		if !allowed[key] || geckoDefaults || key == "obfs" && q.Get(key) != "" && q.Get(key) != "salamander" && q.Get(key) != "gecko" {
+			// Never delegate an Xray-only trust/mask control to a URI
+			// converter that cannot represent it.
+			for _, extension := range []string{"vcn", "ech", "minPacketSize", "maxPacketSize"} {
+				if q.Get(extension) != "" {
+					return rejected("hysteria2", parameterReason(extension, "с параметрами sing-box не поддерживается"), raw)
+				}
+			}
 			s := singURI(raw)
 			s.Notes = append(s.Notes, notes...)
 			if first(q.Get("pinSHA256"), q.Get("pin-sha256")) != "" {
@@ -120,9 +128,9 @@ func hy2URI(raw string) model.Server {
 		tls["alpn"] = strings.Split(v, ",")
 	}
 	if v := first(q.Get("pinSHA256"), q.Get("pin-sha256")); v != "" {
-		if pin, ok := certificatePin(v); ok {
-			b, _ := base64.StdEncoding.DecodeString(pin)
-			tls["pinnedPeerCertSha256"] = hex.EncodeToString(b)
+		if pins, ok := certificatePins(v); ok {
+			// v26.12.22 takes a comma-separated scalar, NOT a JSON array.
+			tls["pinnedPeerCertSha256"] = pins
 			delete(tls, "allowInsecure")
 			s.Security = "tls-pin"
 			s.Notes = append(s.Notes, "Сертификат проверяется по pin из ссылки вместо обычной проверки цепочки и имени TLS")
@@ -130,16 +138,59 @@ func hy2URI(raw string) model.Server {
 			fail("pinSHA256")
 		}
 	}
+	if v := q.Get("vcn"); v != "" {
+		// A leaf pin short-circuits Xray's explicit name verifier. The
+		// importer cannot tell a CA pin from a leaf hash, so fail closed
+		// rather than silently losing the provider's extra constraint.
+		if first(q.Get("pinSHA256"), q.Get("pin-sha256")) != "" {
+			fail("vcn")
+		} else if names, ok := panelCertificateNames(v); ok {
+			tls["verifyPeerCertByName"] = names
+			delete(tls, "allowInsecure")
+			if s.Security != "tls-pin" {
+				s.Security = "tls"
+			}
+			s.Notes = append(s.Notes, "Имя сертификата проверяется по vcn вместо имени SNI")
+		} else {
+			fail("vcn")
+		}
+	}
+	if v := q.Get("ech"); v != "" {
+		if panelInlineECH(v) {
+			tls["echConfigList"] = v
+		} else {
+			fail("ech")
+		}
+	}
 	stream := object{"network": "hysteria", "security": "tls", "tlsSettings": tls, "hysteriaSettings": object{"version": 2, "auth": auth}}
 	var masks []any
 	if method := q.Get("obfs"); method != "" {
-		if method != "salamander" || q.Get("obfs-password") == "" {
+		if method != "salamander" && method != "gecko" || q.Get("obfs-password") == "" {
 			fail("obfs")
 		} else {
-			masks = append(masks, object{"type": "salamander", "settings": object{"password": q.Get("obfs-password")}})
+			settings := object{"password": q.Get("obfs-password")}
+			if method == "gecko" {
+				minimum, errMin := strconv.Atoi(q.Get("minPacketSize"))
+				maximum, errMax := strconv.Atoi(q.Get("maxPacketSize"))
+				if errMin != nil || minimum < 1 || minimum > 2048 {
+					fail("minPacketSize")
+				} else if errMax != nil || maximum < minimum || maximum > 2048 {
+					fail("maxPacketSize")
+				} else {
+					settings["packetSize"] = strconv.Itoa(minimum) + "-" + strconv.Itoa(maximum)
+				}
+			}
+			masks = append(masks, object{"type": "salamander", "settings": settings})
 		}
 	} else if q.Get("obfs-password") != "" {
 		fail("obfs-password")
+	}
+	if q.Get("obfs") != "gecko" {
+		for _, key := range []string{"minPacketSize", "maxPacketSize"} {
+			if q.Get(key) != "" {
+				fail(key)
+			}
+		}
 	}
 	if q.Get("mport") != "" && q.Get("ports") != "" && q.Get("mport") != q.Get("ports") {
 		fail("mport")

@@ -36,7 +36,7 @@ func TestHysteriaParameterSubscriptionMatrix(t *testing.T) {
 		cases = append(cases, testCase{name: pair[0] + "-" + pair[1], query: pair[0] + "=" + url.QueryEscape(pair[1]), noteKey: pair[0]})
 	}
 	for _, pair := range [][2]string{
-		{"ech", "security-value"}, {"vcn", "security-value"},
+		{"ech", "security-value"}, {"vcn", "security-value/"},
 		{"disable_sni", "true"}, {"enable_tls", "false"},
 		{"obfs", "unknown-mask"}, {"udp", "0"}, {"udp", "false"},
 		{"fragment", "1"}, {"type", "ws"}, {"type", "grpc"},
