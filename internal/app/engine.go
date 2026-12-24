@@ -1,0 +1,1048 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/proxy"
+
+	"luch/internal/brand"
+	"luch/internal/core"
+	"luch/internal/model"
+	"luch/internal/prober"
+	"luch/internal/sysproxy"
+	"luch/internal/tun"
+)
+
+// connection is one "on" session. Ports and the SOCKS password stay the same across
+// server switches, so the system proxy never has to change while we switch.
+type connection struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	auto   bool
+	mode   string
+
+	socksPort, httpPort, apiPort int
+	user, pass                   string
+
+	elev      tun.Elevated // TUN mode only
+	bindIface string       // TUN mode: the physical interface, found before TUN starts
+	sysSet    bool         // we set the system proxy
+	failures  int          // consecutive restarts that did not hold
+
+	mu       sync.Mutex
+	server   model.Server
+	inst     core.Instance
+	sb       *singRun // second core for a sing-box server
+	stats    *core.Stats
+	geoReady bool
+	switchN  int
+	fragment bool // the running core fragments the TLS ClientHello
+}
+
+func (c *connection) sysOn() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sysSet
+}
+
+func (c *connection) setSys(v bool) {
+	c.mu.Lock()
+	c.sysSet = v
+	c.mu.Unlock()
+}
+
+// GetStatus returns the current status.
+func (a *App) GetStatus() model.Status {
+	if a.opt.UIReadyFile != "" {
+		a.uiReady.Do(func() {
+			_ = os.WriteFile(a.opt.UIReadyFile, []byte("GetStatus called by the page at "+time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
+		})
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.status
+}
+
+func (a *App) setStatus(f func(s *model.Status)) {
+	a.mu.Lock()
+	f(&a.status)
+	s := a.status
+	a.mu.Unlock()
+	a.opt.Emit(EventStatus, s)
+}
+
+// Step codes the interface draws as a chain (CONTRACT.md Status.step, frontend STEPS).
+const (
+	StepSub    = "sub"    // subscription / list of servers
+	StepServer = "server" // choosing a server by probes
+	StepCore   = "core"   // starting Xray
+	StepNet    = "net"    // TUN adapter or system proxy
+	StepCheck  = "check"  // real traffic through the server
+)
+
+// stepError carries the step at which connecting failed.
+type stepError struct {
+	step string
+	err  error
+}
+
+func (e *stepError) Error() string { return e.err.Error() }
+func (e *stepError) Unwrap() error { return e.err }
+
+func atStep(step string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var se *stepError
+	if errors.As(err, &se) {
+		return err
+	}
+	return &stepError{step: step, err: err}
+}
+
+func stepOf(err error, def string) string {
+	var se *stepError
+	if errors.As(err, &se) {
+		return se.step
+	}
+	return def
+}
+
+// step moves the status to a step; text is the Russian line for the log.
+func (a *App) step(state, code, text string) {
+	a.logf("app", "%s", text)
+	a.setStatus(func(s *model.Status) {
+		s.State = state
+		s.Step = code
+		if state != model.StateError && state != model.StateSwitching {
+			s.Error = ""
+		}
+	})
+}
+
+// Connect turns the VPN on. serverID "" means auto: the server is chosen by real traffic.
+func (a *App) Connect(serverID string) error {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+	a.disconnectLocked(false)
+
+	a.mu.Lock()
+	settings := a.st.Settings
+	settings.ServerID = serverID
+	a.st.Settings.ServerID = serverID
+	a.saveLocked()
+	a.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(a.ctx())
+	c := &connection{ctx: ctx, cancel: cancel, auto: serverID == "", mode: settings.Mode}
+	fail := func(err error) error {
+		cancel()
+		a.teardown(c, false)
+		a.setStatus(func(s *model.Status) {
+			s.State = model.StateError
+			s.Step = stepOf(err, StepCore)
+			s.Error = err.Error()
+			s.NetBlocked = false
+			s.Up, s.Down = 0, 0
+		})
+		a.logf("app", "ошибка: %v", err)
+		return err
+	}
+	a.setStatus(func(s *model.Status) {
+		*s = model.Status{State: model.StateConnecting, Step: StepSub, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
+	})
+
+	if _, err := a.opt.Core.Version(ctx); err != nil {
+		return fail(atStep(StepCore, fmt.Errorf("ядро Xray не найдено рядом с программой (папка core): %w", err)))
+	}
+	ports, err := prober.FreePorts(3)
+	if err != nil {
+		return fail(err)
+	}
+	c.socksPort, c.httpPort, c.apiPort = ports[0], ports[1], ports[2]
+	if c.mode == "tun" || (!sysproxy.Supported() && !a.opt.OpenLocalProxy) {
+		c.user, c.pass = prober.RandomToken(8), prober.RandomToken(16)
+	}
+	// Windows' system proxy has no place for a password, so in proxy mode the local
+	// ports stay open to programs on this PC (random ports, 127.0.0.1 only). The UI says so.
+
+	if c.mode == "tun" {
+		c.bindIface = prober.DefaultInterface(tunName())
+		a.resolve.warm(ctx, a.servers(""))
+		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName()})
+		if errors.Is(err, tun.ErrNeedAdmin) {
+			// Not an error: a question to the person (restart as administrator).
+			cancel()
+			a.setStatus(func(s *model.Status) {
+				*s = model.Status{State: model.StateOff, ServerID: serverID, NeedAdmin: true, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
+			})
+			a.logf("app", "TUN: нужны права администратора, спрашиваю, перезапустить ли Luch от администратора")
+			return nil
+		}
+		if err != nil {
+			return fail(atStep(StepNet, fmt.Errorf("режим TUN: %w", err)))
+		}
+		c.elev = elev
+	}
+
+	var server model.Server
+	if c.auto {
+		server, err = a.pickServer(ctx, nil, "")
+	} else {
+		server, err = a.serverByID(serverID)
+	}
+	if err != nil {
+		return fail(atStep(StepServer, err))
+	}
+	if err := a.startOn(c, server); err != nil {
+		return fail(atStep(StepCore, err))
+	}
+	if c.mode == "proxy" {
+		err := a.opt.SysProxy.Set(sysproxy.Config{HTTP: fmt.Sprintf("127.0.0.1:%d", c.httpPort), Socks: fmt.Sprintf("127.0.0.1:%d", c.socksPort), Bypass: sysproxy.DefaultBypass})
+		switch {
+		case errors.Is(err, sysproxy.ErrUnsupported):
+			a.logf("app", "системный прокси здесь не ставится: программы подключаются к SOCKS 127.0.0.1:%d или HTTP 127.0.0.1:%d", c.socksPort, c.httpPort)
+		case err != nil:
+			return fail(atStep(StepNet, fmt.Errorf("не удалось включить системный прокси: %w", err)))
+		default:
+			c.setSys(true)
+		}
+	}
+	a.mu.Lock()
+	a.conn = c
+	a.st.LastServerID = server.ID
+	a.saveLocked()
+	a.mu.Unlock()
+	a.setStatus(func(s *model.Status) {
+		s.State = model.StateOn
+		s.ServerID = server.ID
+		s.Since = time.Now().Unix()
+		s.Step = ""
+		s.Error = ""
+		s.NetBlocked = false
+	})
+	a.logf("app", "подключено через %s (%s)", nameOr(server.Name, "сервер"), prober.Family(server))
+	go a.watch(c)
+	go a.monitor(c)
+	go a.statsLoop(c)
+	c.mu.Lock()
+	geoOK := c.geoReady
+	c.mu.Unlock()
+	if !geoOK {
+		go a.fetchGeo(c)
+	}
+	return nil
+}
+
+// Disconnect turns the VPN off and always opens the network.
+func (a *App) Disconnect() error {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+	a.disconnectLocked(true)
+	return nil
+}
+
+func (a *App) disconnectLocked(announce bool) {
+	a.mu.Lock()
+	c := a.conn
+	a.conn = nil
+	a.mu.Unlock()
+	if c != nil {
+		c.cancel()
+		a.teardown(c, true)
+		a.logf("app", "отключено")
+	}
+	if announce || c != nil {
+		a.setStatus(func(s *model.Status) {
+			*s = model.Status{State: model.StateOff, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
+		})
+	}
+}
+
+// teardown stops the core and restores the system. openNet=true also lifts the kill switch.
+func (a *App) teardown(c *connection, openNet bool) {
+	c.mu.Lock()
+	inst, stats, sb := c.inst, c.stats, c.sb
+	c.inst, c.stats, c.sb = nil, nil, nil
+	c.mu.Unlock()
+	if stats != nil {
+		stats.Close()
+	}
+	if inst != nil {
+		_ = inst.Stop()
+	}
+	if sb != nil {
+		_ = sb.inst.Stop()
+	}
+	if c.sysOn() {
+		if err := a.opt.SysProxy.Restore(); err != nil {
+			a.logf("app", "не удалось вернуть системный прокси: %v", err)
+		}
+		c.setSys(false)
+	}
+	if c.elev != nil {
+		if openNet {
+			_ = c.elev.Guard().Unblock()
+		}
+		_ = c.elev.Close()
+		c.elev = nil
+	}
+}
+
+func (a *App) serverByID(id string) (model.Server, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, s := range a.st.Servers {
+		if s.ID == id {
+			if s.Unsupported != "" {
+				return model.Server{}, fmt.Errorf("сервер %s не поддерживается: %s", s.Name, s.Unsupported)
+			}
+			return s, nil
+		}
+	}
+	return model.Server{}, errors.New("сервер не найден, обновите подписку")
+}
+
+// pickServer chooses the best server by real traffic on this network. Servers of the
+// families in avoid go last; exclude is skipped entirely.
+func (a *App) pickServer(ctx context.Context, avoid map[string]bool, exclude string) (model.Server, error) {
+	all := filterServers(a.servers(""), func(s model.Server) bool { return s.Unsupported == "" && s.ID != exclude })
+	if len(all) == 0 {
+		return model.Server{}, atStep(StepSub, errors.New("нет серверов: добавьте подписку или ссылку"))
+	}
+	probes := a.lastProbes()
+	now := time.Now().Unix()
+	fresh := func(p model.Probe) bool { return p.At > 0 && now-p.At < int64(a.opt.Fresh.Seconds()) }
+
+	ranked := prober.Rank(all, probes, avoid)
+	// Trust a fresh good result only if it is the top of the ranking.
+	if p := probes[ranked[0].ID]; fresh(p) && prober.Usable(p.State) && !avoid[prober.Family(ranked[0])] {
+		return a.confirm(ctx, ranked, probes, avoid)
+	}
+	a.step(currentState(a), StepServer, fmt.Sprintf("Проверяю серверы реальным трафиком (%d)", len(all)))
+	toProbe := ranked
+	if len(toProbe) > 40 {
+		toProbe = toProbe[:40]
+	}
+	res := a.probe(ctx, toProbe)
+	for _, p := range res {
+		probes[p.ServerID] = p
+	}
+	ranked = prober.Rank(all, probes, avoid)
+	best := ranked[0]
+	if p := probes[best.ID]; prober.Usable(p.State) {
+		return best, nil
+	}
+	return model.Server{}, noServerError(res)
+}
+
+// confirm re-probes the top candidates (up to 3) before trusting a remembered result.
+func (a *App) confirm(ctx context.Context, ranked []model.Server, probes map[string]model.Probe, avoid map[string]bool) (model.Server, error) {
+	n := min(3, len(ranked))
+	a.step(currentState(a), StepServer, "Проверяю лучшие серверы")
+	res := a.probe(ctx, ranked[:n])
+	for _, p := range res {
+		probes[p.ServerID] = p
+	}
+	for _, s := range prober.Rank(ranked[:n], probes, avoid) {
+		if prober.Usable(probes[s.ID].State) {
+			return s, nil
+		}
+	}
+	// The remembered results went stale: check everything.
+	a.step(currentState(a), StepServer, fmt.Sprintf("Проверяю серверы реальным трафиком (%d)", len(ranked)))
+	res = a.probe(ctx, ranked)
+	for _, p := range res {
+		probes[p.ServerID] = p
+	}
+	r := prober.Rank(ranked, probes, avoid)
+	if prober.Usable(probes[r[0].ID].State) {
+		return r[0], nil
+	}
+	return model.Server{}, noServerError(res)
+}
+
+func currentState(a *App) string {
+	s := a.GetStatus().State
+	if s == model.StateOn || s == model.StateSwitching {
+		return model.StateSwitching
+	}
+	return model.StateConnecting
+}
+
+func noServerError(res []model.Probe) error {
+	count := map[string]int{}
+	reason := ""
+	for _, p := range res {
+		count[p.State]++
+		if reason == "" && p.Reason != "" {
+			reason = p.Reason
+		}
+	}
+	parts := []string{}
+	for _, st := range []string{model.ProbeFrozen, model.ProbeBlocked, model.ProbeDown, model.ProbeUnknown} {
+		if count[st] > 0 {
+			parts = append(parts, fmt.Sprintf("%s: %d", stateRu(st), count[st]))
+		}
+	}
+	msg := "ни один сервер не пропускает трафик (" + strings.Join(parts, ", ") + ")"
+	if reason != "" {
+		msg += ". Например: " + reason
+	}
+	return errors.New(msg)
+}
+
+func stateRu(s string) string {
+	switch s {
+	case model.ProbeOK:
+		return "работает"
+	case model.ProbeSlow:
+		return "медленно"
+	case model.ProbeFrozen:
+		return "заморожены"
+	case model.ProbeBlocked:
+		return "заблокированы"
+	case model.ProbeDown:
+		return "недоступны"
+	}
+	return "не оценить"
+}
+
+// startOn builds the config for server and starts the core on the connection's ports.
+func (a *App) startOn(c *connection, server model.Server) error {
+	a.step(currentState(a), StepCore, "Запускаю ядро: "+nameOr(server.Name, server.Address))
+	a.mu.Lock()
+	settings := a.st.Settings
+	a.mu.Unlock()
+	// Fragment "auto": on only for a server that, on this network, works with it and froze
+	// without it (Probe.Fragment).
+	useFrag := settings.Fragment == "on" && prober.FragmentEligible(server)
+	if settings.Fragment == "auto" {
+		useFrag = a.lastProbes()[server.ID].Fragment && prober.FragmentEligible(server)
+	}
+	if useFrag {
+		settings.Fragment = "on"
+	} else {
+		settings.Fragment = "off"
+	}
+	if c.mode != "tun" && len(settings.AppRules) > 0 {
+		// Per-app rules need TUN; in proxy mode they are kept but not applied.
+		settings.AppRules = nil
+	}
+	profile := a.profileFor(settings.ProfileID)
+	geoDir := a.geoDir(profile)
+	ready := geoReady(geoDir)
+	c.mu.Lock()
+	c.geoReady = ready
+	c.mu.Unlock()
+	xserver := server
+	var sb *singRun
+	if isSingbox(server) {
+		sset := settings
+		sset.Mode = c.mode
+		var err error
+		sb, err = a.startSingbox(c.ctx, server, sset, c.bindIface, func(l string) { a.logs.add("sing-box", l) })
+		if err != nil {
+			return err
+		}
+		xserver = sb.bridged
+	}
+	stopSB := func() {
+		if sb != nil {
+			_ = sb.inst.Stop()
+		}
+	}
+	in := BuildInput{Server: xserver, Settings: settings, Profile: profile,
+		SocksPort: c.socksPort, HTTPPort: c.httpPort, User: c.user, Pass: c.pass, APIPort: c.apiPort}
+	if sb != nil {
+		in.ServerIP = sb.serverIP
+	}
+	if ready {
+		in.GeoDir = geoDir
+	}
+	if c.mode == "tun" {
+		in.TunName = tunName()
+	}
+	cfg, err := a.opt.Deps.Build(in)
+	if err != nil {
+		stopSB()
+		return fmt.Errorf("не удалось собрать конфиг: %w", err)
+	}
+	x, isXray := a.opt.Core.(*core.Xray)
+	if isXray && ready {
+		x = &core.Xray{Dir: x.Dir, AssetDir: geoDir}
+	}
+	if isXray {
+		if err := x.Test(c.ctx, cfg); err != nil {
+			stopSB()
+			return err
+		}
+	} else if err := a.opt.Core.Test(c.ctx, cfg); err != nil {
+		stopSB()
+		return err
+	}
+	var runner core.Runner
+	if isXray {
+		runner = x.Runner()
+	} else {
+		runner = a.opt.Core.Runner()
+	}
+	inst, err := runner.Start(c.ctx, cfg, func(l string) { a.logs.add("xray", l) })
+	if err != nil {
+		stopSB()
+		return err
+	}
+	if err := prober.WaitPorts(c.ctx, []int{c.socksPort, c.httpPort}, inst, 15*time.Second); err != nil {
+		_ = inst.Stop()
+		stopSB()
+		return fmt.Errorf("ядро не запустилось: %w", err)
+	}
+	if sb != nil {
+		// sing-box dying is a core crash too: stopping Xray hands it to watch/recover.
+		go func(sbi, xi core.Instance) {
+			select {
+			case <-sbi.Done():
+				c.mu.Lock()
+				still := c.inst == xi
+				c.mu.Unlock()
+				if still && a.isCurrent(c) {
+					a.logf("app", "sing-box остановился: %v", sbi.Err())
+					_ = xi.Stop()
+				}
+			case <-xi.Done():
+			}
+		}(sb.inst, inst)
+	}
+	st, err := core.DialStats(c.apiPort)
+	if err != nil {
+		a.logf("app", "счётчики трафика недоступны: %v", err)
+	}
+	c.mu.Lock()
+	c.server, c.inst, c.stats, c.fragment, c.sb = server, inst, st, useFrag, sb
+	c.mu.Unlock()
+	if useFrag {
+		a.logf("app", "фрагментация TLS включена для %s", nameOr(server.Name, "сервера"))
+	}
+	if !ready {
+		a.setStatus(func(s *model.Status) {
+			s.Notice = "Геобазы ещё не загружены: часть российских сайтов может идти через VPN"
+		})
+	} else {
+		a.setStatus(func(s *model.Status) { s.Notice = "" })
+	}
+	return nil
+}
+
+func tunName() string { return brand.Name }
+
+func (a *App) profileFor(id string) model.RoutingProfile {
+	for _, p := range a.ListProfiles() {
+		if p.ID == id {
+			return p
+		}
+	}
+	return a.opt.Deps.BuiltInProfile()
+}
+
+// geoDir is the profile's own folder for geoip.dat / geosite.dat.
+func (a *App) geoDir(p model.RoutingProfile) string { return GeoDir(a.store.Dir(), p) }
+
+// GeoDir is the folder of a profile's databases inside the data folder.
+func GeoDir(dataDir string, p model.RoutingProfile) string {
+	id := p.ID
+	if id == "" {
+		id = "builtin"
+	}
+	id = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, id)
+	return filepath.Join(dataDir, "profiles", id)
+}
+
+// fetchGeo downloads the profile's databases through the running tunnel, then restarts
+// the core with the full routing. A failed download is retried with growing pauses
+// (Options.GeoRetry) for as long as this connection lives; Disconnect stops it.
+func (a *App) fetchGeo(c *connection) {
+	retryGeo(c.ctx, a.opt.GeoRetry, func() (bool, error) {
+		if !a.isCurrent(c) {
+			return true, nil
+		}
+		return a.fetchGeoOnce(c)
+	}, func(n int, wait time.Duration, err error) {
+		a.logf("geo", "базы не скачались (попытка %d): %v; повтор через %s", n, err, roundDur(wait))
+	})
+}
+
+// retryGeo calls try until it reports done or ctx ends. After the k-th failure it waits
+// delays[k] (the last delay repeats). It returns the number of tries made.
+func retryGeo(ctx context.Context, delays []time.Duration, try func() (done bool, err error), onFail func(n int, wait time.Duration, err error)) int {
+	if len(delays) == 0 {
+		delays = defaultGeoRetry
+	}
+	for n := 1; ; n++ {
+		if ctx.Err() != nil {
+			return n - 1
+		}
+		done, err := try()
+		if done || ctx.Err() != nil {
+			return n
+		}
+		wait := delays[min(n-1, len(delays)-1)]
+		if onFail != nil {
+			onFail(n, wait, err)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return n
+		case <-t.C:
+		}
+	}
+}
+
+// defaultGeoRetry: quick retries first (a fresh tunnel may still be settling), then at
+// most every 10 minutes so a long blocked download does not eat the subscription limit.
+var defaultGeoRetry = []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute}
+
+func roundDur(d time.Duration) string {
+	switch {
+	case d >= time.Minute && d%time.Minute == 0:
+		return fmt.Sprintf("%d мин", int(d/time.Minute))
+	case d >= time.Second:
+		return fmt.Sprintf("%d с", int(d.Round(time.Second)/time.Second))
+	}
+	return d.String()
+}
+
+// fetchGeoOnce makes one download attempt. done=true also covers "nothing to do" cases
+// (no addresses in the profile, databases already there).
+func (a *App) fetchGeoOnce(c *connection) (bool, error) {
+	profile := a.profileFor(a.GetSettings().ProfileID)
+	dir := a.geoDir(profile)
+	if geoReady(dir) {
+		c.mu.Lock()
+		ready := c.geoReady
+		c.mu.Unlock()
+		if !ready {
+			a.restartSame(c, "Применяю профиль маршрутизации")
+		}
+		return true, nil
+	}
+	urls, err := a.opt.Deps.GeoURLs(profile)
+	if err != nil || urls.GeoIP == "" || urls.GeoSite == "" {
+		a.logf("geo", "у профиля нет адресов баз: %v", err)
+		return true, nil
+	}
+	hc := a.tunnelClient(c)
+	var x *core.Xray
+	if xx, ok := a.opt.Core.(*core.Xray); ok {
+		x = xx
+	}
+	err = core.DownloadGeo(c.ctx, hc, dir, urls.GeoIP, urls.GeoSite, func(testDir string) error {
+		if x == nil {
+			return nil
+		}
+		c.mu.Lock()
+		srv := c.server
+		c.mu.Unlock()
+		in := BuildInput{Server: srv, Settings: a.GetSettings(), Profile: profile, SocksPort: c.socksPort, HTTPPort: c.httpPort, User: c.user, Pass: c.pass, APIPort: c.apiPort, GeoDir: testDir}
+		cfg, err := a.opt.Deps.Build(in)
+		if err != nil {
+			return err
+		}
+		return (&core.Xray{Dir: x.Dir, AssetDir: testDir}).Test(c.ctx, cfg)
+	})
+	if err != nil {
+		return false, err
+	}
+	a.logf("geo", "базы маршрутизации скачаны, применяю профиль")
+	a.restartSame(c, "Применяю профиль маршрутизации")
+	return true, nil
+}
+
+// tunnelClient sends HTTP through our own SOCKS inbound (with its password).
+func (a *App) tunnelClient(c *connection) *http.Client {
+	var auth *proxy.Auth
+	if c.user != "" {
+		auth = &proxy.Auth{User: c.user, Password: c.pass}
+	}
+	d, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", c.socksPort), auth, &net.Dialer{Timeout: 10 * time.Second})
+	if err != nil {
+		return a.opt.HTTPClient
+	}
+	return &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{DialContext: d.(proxy.ContextDialer).DialContext, ForceAttemptHTTP2: true}}
+}
+
+// httpClient is the tunnel when connected, else the plain client.
+func (a *App) httpClient() *http.Client {
+	a.mu.Lock()
+	c := a.conn
+	a.mu.Unlock()
+	if c != nil {
+		return a.tunnelClient(c)
+	}
+	return a.opt.HTTPClient
+}
+
+// restartSame restarts the core on the same server (new geo, new settings, after a crash).
+func (a *App) restartSame(c *connection, why string) error {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+	if !a.isCurrent(c) {
+		return nil
+	}
+	c.mu.Lock()
+	srv := c.server
+	c.mu.Unlock()
+	return a.switchTo(c, srv, why)
+}
+
+func (a *App) isCurrent(c *connection) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.conn == c && c.ctx.Err() == nil
+}
+
+// switchTo replaces the running core with one for server. With the kill switch on, the
+// network stays closed for the gap. Must hold connectMu.
+func (a *App) switchTo(c *connection, server model.Server, why string) error {
+	a.mu.Lock()
+	ks := a.st.Settings.KillSwitch
+	a.mu.Unlock()
+	a.step(model.StateSwitching, StepCore, why)
+	if ks {
+		a.block(c)
+	}
+	c.mu.Lock()
+	old, st, oldSB := c.inst, c.stats, c.sb
+	c.inst, c.stats, c.sb = nil, nil, nil
+	c.switchN++
+	c.mu.Unlock()
+	if st != nil {
+		st.Close()
+	}
+	if old != nil {
+		_ = old.Stop()
+	}
+	if oldSB != nil {
+		_ = oldSB.inst.Stop()
+	}
+	if err := a.startOn(c, server); err != nil {
+		return err
+	}
+	a.unblock(c)
+	a.setStatus(func(s *model.Status) {
+		s.State = model.StateOn
+		s.ServerID = server.ID
+		s.Step = ""
+		s.Error = ""
+	})
+	a.mu.Lock()
+	a.st.LastServerID = server.ID
+	a.saveLocked()
+	a.mu.Unlock()
+	go a.watch(c)
+	return nil
+}
+
+func (a *App) block(c *connection) {
+	if c.elev != nil {
+		if err := c.elev.Guard().Block(); err != nil {
+			a.logf("app", "kill switch: не удалось закрыть сеть: %v", err)
+			return
+		}
+	}
+	// Proxy mode: the system proxy keeps pointing at our (now silent) port, which blocks
+	// programs that follow it. Programs that ignore the system proxy are not covered.
+	a.setStatus(func(s *model.Status) { s.NetBlocked = true })
+}
+
+func (a *App) unblock(c *connection) {
+	if c.elev != nil {
+		_ = c.elev.Guard().Unblock()
+	}
+	a.sessionGuard(c)
+	a.setStatus(func(s *model.Status) { s.NetBlocked = false })
+}
+
+// sessionGuard: with the kill switch on in TUN, Xray's own "all" leak filter keeps every
+// program but xray.exe inside the tunnel. For a sing-box server that filter would also shut
+// out sing-box.exe, so xrayconf leaves it off and our filters (which let xray.exe,
+// sing-box.exe and the TUN adapter through) hold the network closed instead.
+func (a *App) sessionGuard(c *connection) {
+	if c.elev == nil {
+		return
+	}
+	a.mu.Lock()
+	ks := a.st.Settings.KillSwitch
+	a.mu.Unlock()
+	c.mu.Lock()
+	sing := c.sb != nil
+	c.mu.Unlock()
+	if ks && sing {
+		if err := c.elev.Guard().Block(); err != nil {
+			a.logf("app", "kill switch для sing-box: не удалось закрыть сеть вне туннеля: %v", err)
+		}
+	}
+}
+
+// watch reacts to the core exiting on its own.
+func (a *App) watch(c *connection) {
+	c.mu.Lock()
+	inst := c.inst
+	c.mu.Unlock()
+	if inst == nil {
+		return
+	}
+	select {
+	case <-c.ctx.Done():
+		return
+	case <-inst.Done():
+	}
+	c.mu.Lock()
+	still := c.inst == inst
+	c.mu.Unlock()
+	if !still || !a.isCurrent(c) {
+		return // stopped on purpose (switch or disconnect)
+	}
+	err := inst.Err()
+	a.logf("app", "ядро упало: %v", err)
+	a.mu.Lock()
+	ks := a.st.Settings.KillSwitch
+	a.mu.Unlock()
+	if ks {
+		a.block(c)
+	} else if c.sysOn() {
+		// Without the kill switch the network must work while we reconnect.
+		_ = a.opt.SysProxy.Restore()
+		c.setSys(false)
+	}
+	a.setStatus(func(s *model.Status) {
+		s.State = model.StateSwitching
+		s.Step = StepCore
+		s.Error = "Ядро остановилось, перезапускаю"
+	})
+	go a.recover(c)
+}
+
+func (a *App) recover(c *connection) {
+	for attempt := 1; attempt <= 3; attempt++ {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(time.Duration(attempt) * time.Second):
+		}
+		a.connectMu.Lock()
+		if !a.isCurrent(c) {
+			a.connectMu.Unlock()
+			return
+		}
+		c.mu.Lock()
+		srv := c.server
+		c.mu.Unlock()
+		if attempt == 3 && c.auto {
+			if s, err := a.pickServer(c.ctx, nil, srv.ID); err == nil {
+				srv = s
+			}
+		}
+		err := a.switchTo(c, srv, fmt.Sprintf("Перезапуск ядра, попытка %d", attempt))
+		if err == nil && c.mode == "proxy" && !c.sysOn() {
+			if e := a.opt.SysProxy.Set(sysproxy.Config{HTTP: fmt.Sprintf("127.0.0.1:%d", c.httpPort), Bypass: sysproxy.DefaultBypass}); e == nil {
+				c.setSys(true)
+			}
+		}
+		a.connectMu.Unlock()
+		if err == nil {
+			return
+		}
+		a.logf("app", "перезапуск не удался: %v", err)
+	}
+	a.setStatus(func(s *model.Status) {
+		s.State = model.StateError
+		s.Step = StepCore
+		s.Error = "Ядро не удаётся перезапустить. Подробности в журнале; «Отключить» вернёт обычный интернет."
+	})
+}
+
+// monitor watches the active server: traffic counters every tick decide whether and how
+// often to spend a light real-traffic probe (monitorPolicy), and a bad result, confirmed
+// once, moves to another server (auto) or to fragmentation (Fragment "auto").
+func (a *App) monitor(c *connection) {
+	t := time.NewTicker(a.opt.MonitorTick)
+	defer t.Stop()
+	pol := newMonitorPolicy(a.opt.Monitor, a.opt.MonitorActive, time.Now())
+	light := a.opt.Probe.Light()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+		}
+		st := a.GetStatus()
+		due, why := pol.observe(time.Now(), st.UpTotal, st.DownTotal)
+		if !due {
+			continue
+		}
+		c.mu.Lock()
+		srv, frag := c.server, c.fragment
+		c.mu.Unlock()
+		a.logf("app", "проверка текущего сервера: %s", why)
+		p := a.probeWith(c.ctx, light, []model.Server{srv})[0]
+		if c.ctx.Err() != nil {
+			return
+		}
+		if (prober.Usable(p.State) || p.State == model.ProbeUnknown) && !(p.Fragment && !frag) {
+			if a.GetStatus().Error != "" && a.GetStatus().State == model.StateOn {
+				a.setStatus(func(s *model.Status) { s.Error = ""; s.Step = "" })
+			}
+			continue
+		}
+		if prober.Usable(p.State) && p.Fragment && !frag {
+			// Plain freezes, fragmented works: keep the server, turn fragmentation on.
+			a.logf("app", "сервер %s: %s", nameOr(srv.Name, "текущий"), p.Reason)
+			if err := a.restartSame(c, "Включаю фрагментацию TLS для этого сервера"); err != nil {
+				a.logf("app", "перезапуск с фрагментацией: %v", err)
+			}
+			continue
+		}
+		// Confirm once: a single bad probe can be a hiccup.
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(a.opt.Recheck):
+		}
+		p = a.probeWith(c.ctx, light, []model.Server{srv})[0]
+		if c.ctx.Err() != nil || prober.Usable(p.State) || p.State == model.ProbeUnknown {
+			continue
+		}
+		a.logf("app", "сервер %s: %s — %s", nameOr(srv.Name, "текущий"), p.State, p.Reason)
+		if !c.auto {
+			a.setStatus(func(s *model.Status) {
+				s.Step = StepCheck
+				s.Error = "Выбранный сервер не пропускает трафик: " + p.Reason + ". Включите «Авто», чтобы клиент сам переключался."
+			})
+			continue
+		}
+		a.autoSwitch(c, srv, p)
+		pol.probed(time.Now())
+	}
+}
+
+// autoSwitch moves to the best other server, preferring another transport family.
+func (a *App) autoSwitch(c *connection, from model.Server, why model.Probe) {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+	if !a.isCurrent(c) {
+		return
+	}
+	a.mu.Lock()
+	ks := a.st.Settings.KillSwitch
+	a.mu.Unlock()
+	msg := fmt.Sprintf("%s: %s. Ищу сервер с другим транспортом.", nameOr(from.Name, "Сервер"), why.Reason)
+	a.step(model.StateSwitching, StepCheck, msg)
+	a.setStatus(func(s *model.Status) { s.Error = msg })
+	if ks {
+		a.block(c)
+	}
+	avoid := map[string]bool{prober.Family(from): true}
+	next, err := a.pickServer(c.ctx, avoid, from.ID)
+	if err != nil {
+		a.logf("app", "замены нет: %v", err)
+		a.unblockIfAllowed(c, ks)
+		a.setStatus(func(s *model.Status) {
+			s.State = model.StateOn
+			s.Step = StepCheck
+			s.Error = "Сервер не пропускает трафик, замены нет: " + err.Error()
+		})
+		return
+	}
+	if err := a.switchTo(c, next, fmt.Sprintf("Переключаюсь на %s (%s)", nameOr(next.Name, next.Address), prober.Family(next))); err != nil {
+		a.logf("app", "переключение не удалось: %v", err)
+		a.setStatus(func(s *model.Status) { s.State = model.StateError; s.Step = StepCore; s.Error = err.Error() })
+		return
+	}
+	a.logf("app", "переключился с %s на %s", nameOr(from.Name, "сервера"), nameOr(next.Name, "другой"))
+}
+
+func (a *App) unblockIfAllowed(c *connection, ks bool) {
+	// The old core still runs; the network can open again.
+	a.unblock(c)
+}
+
+// statsLoop turns Xray counters into speeds once a second.
+func (a *App) statsLoop(c *connection) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	var lastUp, lastDown int64
+	var lastInst core.Instance
+	var baseUp, baseDown int64
+	flushN := 0
+	st0 := a.GetStatus()
+	baseUp, baseDown = st0.UpTotal, st0.DownTotal
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+		}
+		c.mu.Lock()
+		stats, inst := c.stats, c.inst
+		c.mu.Unlock()
+		if stats == nil {
+			continue
+		}
+		up, down, err := stats.Traffic(c.ctx)
+		if err != nil {
+			continue
+		}
+		if inst != lastInst {
+			// New core process: counters restart from zero.
+			s := a.GetStatus()
+			baseUp, baseDown = s.UpTotal, s.DownTotal
+			lastUp, lastDown, lastInst = 0, 0, inst
+		}
+		du, dd := up-lastUp, down-lastDown
+		if du < 0 {
+			du = 0
+		}
+		if dd < 0 {
+			dd = 0
+		}
+		lastUp, lastDown = up, down
+		if a.usage != nil && (du > 0 || dd > 0) {
+			a.usage.Add(du, dd, time.Now())
+		}
+		if flushN++; flushN%60 == 0 && a.usage != nil {
+			_ = a.usage.Flush()
+		}
+		a.setStatus(func(s *model.Status) {
+			s.Up, s.Down = du, dd
+			s.UpTotal, s.DownTotal = baseUp+up, baseDown+down
+		})
+	}
+}
+
+func readLimited(r io.Reader, n int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, n+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > n {
+		return nil, errors.New("слишком большой ответ")
+	}
+	return b, nil
+}

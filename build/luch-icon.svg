@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 24 24">
+  <!-- The "Луч" mark from the interface (frontend/src/lib/ui/Rail.svelte) on the accent tile. -->
+  <rect x="0.5" y="0.5" width="23" height="23" rx="5.5" fill="#2c49c9"/>
+  <circle cx="7.2" cy="16.8" r="2.9" fill="#ffffff"/>
+  <path d="M9.6 14.4L18.4 5.6" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round"/>
+</svg>

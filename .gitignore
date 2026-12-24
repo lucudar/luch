@@ -1,0 +1,16 @@
+# build output and dependencies
+node_modules/
+frontend/dist/
+*.exe
+*.syso
+*.test
+/release/
+/dist/
+# runtime data, downloaded cores and databases
+data/
+core/
+*.dat
+wincheck-out/
+# local notes
+*.log
+.DS_Store

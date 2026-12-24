@@ -1,0 +1,142 @@
+# Real-Windows proof for what Linux and Wine cannot show: scheduled tasks, TUN through
+# Wintun (routes, DNS, IPv6, WFP), kill switch, system proxy and the WebView2 window.
+# Manual only (private repository, limited minutes). The runner is elevated, so the UAC
+# prompt, the person's "Yes/No" and the restart from a normal window are NOT covered here.
+name: windows-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox window"
+        required: false
+        default: "schtasks proxy tun-xray tun-singbox window"
+
+permissions:
+  contents: read
+
+env:
+  XRAY_TAG: v26.12.22
+  SINGBOX_VERSION: 1.14.11
+  SINGBOX_SHA256: 8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cores (pinned, checksums verified)
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force core, server-core | Out-Null
+          $base = "https://github.com/XTLS/Xray-core/releases/download/$env:XRAY_TAG/Xray-windows-64.zip"
+          Invoke-WebRequest $base -OutFile xray.zip
+          Invoke-WebRequest "$base.dgst" -OutFile xray.zip.dgst
+          $want = (Select-String -Path xray.zip.dgst -Pattern '^SHA2-256=\s*(\w+)').Matches[0].Groups[1].Value.ToLower()
+          $got = (Get-FileHash xray.zip -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $got) { throw "Xray checksum $got != $want" }
+          Expand-Archive xray.zip -DestinationPath xray -Force
+          $sb = "https://github.com/SagerNet/sing-box/releases/download/v$env:SINGBOX_VERSION/sing-box-$env:SINGBOX_VERSION-windows-amd64.zip"
+          Invoke-WebRequest $sb -OutFile sb.zip
+          $got = (Get-FileHash sb.zip -Algorithm SHA256).Hash.ToLower()
+          if ($env:SINGBOX_SHA256 -ne $got) { throw "sing-box checksum $got != $env:SINGBOX_SHA256" }
+          Expand-Archive sb.zip -DestinationPath sb -Force
+          foreach ($d in 'core','server-core') {
+            Copy-Item xray/xray.exe, xray/wintun.dll $d
+            Copy-Item "sb/sing-box-$env:SINGBOX_VERSION-windows-amd64/sing-box.exe" $d
+          }
+          Get-ChildItem core, server-core
+
+      - name: Build Luch.exe and wincheck.exe
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location frontend; npm ci --no-audit --no-fund; npm run build; Pop-Location
+          go build -tags production -trimpath -ldflags "-w -s -H windowsgui" -o Luch.exe .
+          go build -o wincheck.exe ./cmd/wincheck
+          New-Item -ItemType Directory -Force app | Out-Null
+          Copy-Item Luch.exe app/; Copy-Item -Recurse core app/core
+          whoami /groups | Select-String -Pattern 'Mandatory Label'
+
+      - name: Unit tests on Windows (elevate, tun, sysproxy, store, core)
+        timeout-minutes: 8
+        continue-on-error: true
+        id: unit
+        run: |
+          go test -count=1 ./internal/elevate ./internal/tun ./internal/sysproxy ./internal/store ./internal/core ./internal/linkreg 2>&1 | Tee-Object -FilePath unit-tests.txt
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: schtasks (0.2.0 XML refused, 0.3.0 XML works, task runs elevated)
+        if: always() && contains(github.event.inputs.steps, 'schtasks')
+        timeout-minutes: 3
+        continue-on-error: true
+        run: ./wincheck.exe -step schtasks -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 150s; exit $LASTEXITCODE
+
+      - name: System proxy
+        if: always() && contains(github.event.inputs.steps, 'proxy')
+        timeout-minutes: 4
+        continue-on-error: true
+        run: ./wincheck.exe -step proxy -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
+
+      - name: TUN through Xray
+        if: always() && contains(github.event.inputs.steps, 'tun-xray')
+        timeout-minutes: 6
+        continue-on-error: true
+        run: ./wincheck.exe -step tun-xray -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+
+      - name: TUN through sing-box
+        if: always() && contains(github.event.inputs.steps, 'tun-singbox')
+        timeout-minutes: 6
+        continue-on-error: true
+        run: ./wincheck.exe -step tun-singbox -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+
+      - name: WebView2 window
+        if: always() && contains(github.event.inputs.steps, 'window')
+        timeout-minutes: 4
+        continue-on-error: true
+        run: ./wincheck.exe -step window -exe "$PWD/app/Luch.exe" -core "$PWD/app/core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
+
+      - name: Cleanup (always)
+        if: always()
+        timeout-minutes: 3
+        run: ./wincheck.exe -step cleanup -core "$PWD/app/core" -out wincheck-out -deadline 120s; exit 0
+
+      - name: Summary
+        if: always()
+        timeout-minutes: 2
+        run: |
+          if (-not (Test-Path wincheck-out/results.jsonl)) { "no results"; exit 1 }
+          $r = Get-Content wincheck-out/results.jsonl | ForEach-Object { $_ | ConvertFrom-Json }
+          $r | Format-Table step, status, check, detail -AutoSize -Wrap | Out-String -Width 300 | Tee-Object -FilePath wincheck-out/summary.txt
+          "## windows-check" >> $env:GITHUB_STEP_SUMMARY
+          "| step | status | check | detail |" >> $env:GITHUB_STEP_SUMMARY
+          "|---|---|---|---|" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($x in $r) { "| $($x.step) | $($x.status) | $($x.check) | $(($x.detail -replace '\|','/') -replace '\r?\n',' ') |" >> $env:GITHUB_STEP_SUMMARY }
+          $failed = @($r | Where-Object status -eq 'fail').Count
+          $skipped = @($r | Where-Object status -eq 'skip').Count
+          "failed: $failed, skipped: $skipped (skipped is not passed)"
+          if ($failed -gt 0 -or '${{ steps.unit.outcome }}' -eq 'failure') { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wincheck-${{ github.run_id }}
+          path: |
+            wincheck-out/
+            unit-tests.txt
+          retention-days: 14
