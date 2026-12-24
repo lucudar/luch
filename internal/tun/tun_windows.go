@@ -15,7 +15,7 @@ func open(ctx context.Context, o Options) (Elevated, error) {
 	if !IsElevated() {
 		return nil, ErrNeedAdmin
 	}
-	g, err := newWFPGuard(o.Apps, o.TunName, o.TunLocal)
+	g, err := newWFPGuard(o.Apps, o.TunName, o.TunLocal, o.PermitTunAll)
 	if err != nil {
 		return nil, err
 	}

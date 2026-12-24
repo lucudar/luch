@@ -292,7 +292,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		c.bindIface = prober.DefaultInterface(tunName())
 		a.warmServers(ctx, serverID)
 		tn := a.chooseTun()
-		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes()})
+		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes(), PermitTunAll: settings.KillSwitch})
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
 			cancel()
