@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth window"
 
 permissions:
   contents: read
@@ -121,6 +121,12 @@ jobs:
         timeout-minutes: 8
         continue-on-error: true
         run: ./wincheck.exe -step tunbusy -core "$PWD/app/core" -out wincheck-out -deadline 420s; exit $LASTEXITCODE
+
+      - name: DNS through TUN while the WFP policy changes (Xray, sing-box; kill switch off/on)
+        if: always() && contains(github.event.inputs.steps, 'dnsreauth')
+        timeout-minutes: 9
+        continue-on-error: true
+        run: ./wincheck.exe -step dnsreauth -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')
