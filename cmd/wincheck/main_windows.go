@@ -140,6 +140,8 @@ func main() {
 			hysteriaStep()
 		case "dnsname":
 			dnsNameStep()
+		case "tunbusy":
+			tunBusyStep()
 		default:
 			fail("args", "unknown step %q", *step)
 		}

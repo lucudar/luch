@@ -476,7 +476,7 @@ func measureDNS(b benchCtx) {
 	var lat []float64
 	lost := 0
 	for i := 0; i < 30; i++ {
-		d, l := dnsOnce("172.19.0.2:53", freshName(), 2*time.Second)
+		d, l := dnsOnce(net.JoinHostPort(tunDNS(), "53"), freshName(), 2*time.Second)
 		if l {
 			lost++
 		} else {
@@ -539,7 +539,7 @@ func connectCycles(b benchCtx, h *harness, srv model.Server, n int) bool {
 		}
 		mu.Unlock()
 		if h.mode == "tun" {
-			fd, lost := dnsOnce("172.19.0.2:53", freshName(), 2*time.Second)
+			fd, lost := dnsOnce(net.JoinHostPort(tunDNS(), "53"), freshName(), 2*time.Second)
 			if lost {
 				firstLost++
 			} else {
