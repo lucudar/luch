@@ -49,7 +49,11 @@ func Parse(text string) ([]model.Server, error) {
 		return nil, errors.New("Слишком много серверов в подписке")
 	}
 	for i := range items {
-		items[i] = nativeHY1(items[i])
+		var nativePinRejected bool
+		items[i], nativePinRejected = nativeHysteriaPinMetadata(items[i])
+		if !nativePinRejected {
+			items[i] = nativeHY1(items[i])
+		}
 		if items[i].Core == "" && len(items[i].Outbound) > 0 {
 			items[i].Core = "xray"
 		}
@@ -65,7 +69,9 @@ func Parse(text string) ([]model.Server, error) {
 		if json.Unmarshal(items[i].Outbound, &xo) == nil && xo.Stream.TLS.Insecure {
 			items[i].Security = "tls-insecure"
 			items[i].Notes = append(items[i].Notes, "Проверка сертификата отключена в ссылке: сервер могут подменить")
-			items[i] = insecureFallback(items[i])
+			if !nativePinRejected {
+				items[i] = insecureFallback(items[i])
+			}
 		}
 		var so struct {
 			TLS struct {

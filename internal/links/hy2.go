@@ -23,6 +23,10 @@ func hy2URI(raw string) model.Server {
 	if err != nil {
 		return rejected("hysteria2", "Некорректные параметры Hysteria2", raw)
 	}
+	notes, badKey := normalizeHysteriaParams(q, true)
+	if badKey != "" {
+		return rejected("hysteria2", parameterReason(badKey, "некорректные, конфликтующие или неподдерживаемые параметры"), raw)
+	}
 	for key, values := range q {
 		if len(values) != 1 {
 			return rejected("hysteria2", parameterReason(key, "параметр задан несколько раз"), raw)
@@ -31,6 +35,13 @@ func hy2URI(raw string) model.Server {
 	bbr, ok := expandHY2FinalMask(q)
 	if !ok {
 		return rejected("hysteria2", parameterReason("fm", "параметры Hysteria2 некорректны, конфликтуют или не поддерживаются"), raw)
+	}
+	// fm may supply hopping ports. Only after expansion is a standalone
+	// hopInterval known to be a harmless unused performance hint.
+	moreNotes, badKey := normalizeHysteriaParams(q, true)
+	notes = append(notes, moreNotes...)
+	if badKey != "" {
+		return rejected("hysteria2", parameterReason(badKey, "некорректные, конфликтующие или неподдерживаемые параметры"), raw)
 	}
 	// A sing-box-specific extension may delegate below. Pass the validated
 	// expanded fields, never the unsupported raw fm extension.
@@ -47,7 +58,8 @@ func hy2URI(raw string) model.Server {
 	for _, key := range []string{"bbr_profile", "protocol", "auth", "auth-str", "obfsParam"} {
 		known[key] = true
 	}
-	notes, badKey := hysteriaMetadata(q, known)
+	metadataNotes, badKey := hysteriaMetadata(q, known)
+	notes = append(notes, metadataNotes...)
 	if badKey != "" {
 		return rejected("hysteria2", parameterReason(badKey, "расширение транспорта или проверки сервера не поддерживается"), raw)
 	}

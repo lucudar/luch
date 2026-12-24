@@ -31,6 +31,14 @@ func singURI(raw string) model.Server {
 	case "hy2":
 		kind = "hysteria2"
 	}
+	var parameterNotes []string
+	if kind == "hysteria" || kind == "hysteria2" {
+		var badKey string
+		parameterNotes, badKey = normalizeHysteriaParams(q, kind == "hysteria2")
+		if badKey != "" {
+			return rejected(kind, parameterReason(badKey, "некорректные, конфликтующие или неподдерживаемые параметры"), raw)
+		}
+	}
 	p := port(u.Port())
 	if p == 0 && u.Port() == "" {
 		p = 443
@@ -39,6 +47,7 @@ func singURI(raw string) model.Server {
 		}
 	}
 	s := model.Server{Core: "singbox", Protocol: kind, Name: u.Fragment, Address: u.Hostname(), Port: p}
+	s.Notes = parameterNotes
 	o := object{"type": kind, "server": s.Address, "server_port": p}
 	fail := func(keys ...string) {
 		s.Unsupported = "Некорректные или неподдерживаемые параметры ссылки sing-box"
@@ -373,7 +382,7 @@ func singClash(p object) model.Server {
 	q := url.Values{}
 	keys := map[string]string{
 		"sni": "sni", "servername": "sni", "skip-cert-verify": "insecure",
-		"fingerprint": "pinSHA256", "certificate": "unsupported-certificate",
+		"fingerprint": "pinSHA256", "pinSHA256": "pinSHA256", "pin-sha256": "pin-sha256", "pcs": "pcs", "certificate": "unsupported-certificate",
 		"obfs": "obfs", "obfs-password": "obfs-password", "obfs-param": "obfsParam",
 		"ports": "ports", "hop-interval": "hop-interval", "up": "up", "down": "down",
 		"up-speed": "up", "down-speed": "down", "auth": "auth", "auth-str": "auth-str",
@@ -384,6 +393,19 @@ func singClash(p object) model.Server {
 		"client-fingerprint": "fp", "version": "version", "host-key": "host_key",
 	}
 	unsupported := false
+	badField := ""
+	paramValue := func(key string, value any) string {
+		if b, ok := value.(bool); ok {
+			return strconv.FormatBool(b)
+		}
+		switch value.(type) {
+		case string, json.Number, float64, int:
+			return str(value)
+		default:
+			badField = key
+			return ""
+		}
+	}
 	fields := make([]string, 0, len(p))
 	for k := range p {
 		fields = append(fields, k)
@@ -393,7 +415,9 @@ func singClash(p object) model.Server {
 		v := p[k]
 		switch k {
 		case "name", "type", "server", "port", "uuid", "password", "username", "udp", "tfo", "tls":
-			if k == "tfo" && v == true || k == "udp" && v == false || k == "tls" && v == false {
+			if (kind == "hysteria" || kind == "hy" || kind == "hysteria2" || kind == "hy2") && k == "udp" {
+				q.Set("udp", paramValue(k, v))
+			} else if k == "tfo" && v == true || k == "udp" && v == false || k == "tls" && v == false {
 				unsupported = true
 			}
 		case "alpn":
@@ -410,13 +434,17 @@ func singClash(p object) model.Server {
 		default:
 			if to, ok := keys[k]; ok {
 				value := str(v)
-				if b, ok := v.(bool); ok {
+				if kind == "hysteria" || kind == "hy" || kind == "hysteria2" || kind == "hy2" {
+					value = paramValue(k, v)
+				} else if b, ok := v.(bool); ok {
 					value = strconv.FormatBool(b)
 				}
 				if previous := q.Get(to); previous != "" && previous != value {
 					unsupported = true
 				}
 				q.Set(to, value)
+			} else if kind == "hysteria" || kind == "hy" || kind == "hysteria2" || kind == "hy2" {
+				q.Set(k, paramValue(k, v))
 			} else {
 				unsupported = true
 			}
@@ -467,6 +495,9 @@ func singClash(p object) model.Server {
 	s.Name = str(p["name"])
 	if unsupported {
 		s.Unsupported = "Расширенные или неподдерживаемые параметры Clash sing-box"
+	}
+	if badField != "" {
+		s.Unsupported = parameterReason(badField, "ожидается скалярное значение параметра")
 	}
 	return s
 }

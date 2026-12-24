@@ -25,6 +25,8 @@ func TestHysteriaProviderExplicitTLS(t *testing.T) {
 		"HY2 IP SNI":               "hy2://password@192.0.2.1:443?security=tls&sni=edge.test",
 		"HY2 masks":                "hy2://password@example.test:443?security=tls&obfs=salamander&obfs-password=mask-password&mport=443,5000-5100",
 		"HY2 pin":                  "hy2://password@example.test:443?security=tls&pinSHA256=" + strings.Repeat("01", 32),
+		"HY2 pcs":                  "hy2://password@example.test:443?security=tls&pcs=" + strings.Repeat("01", 32),
+		"HY2 pcs insecure":         "hy2://password@example.test:443?security=tls&pcs=" + strings.Repeat("01", 32) + "&insecure=1",
 		"HY2 insecure":             "hy2://password@example.test:443?security=tls&insecure=1",
 		"HY2 fingerprint":          "hy2://password@example.test:443?security=tls&fp=chrome&sni=edge.test",
 		"HY2 fingerprint insecure": "hy2://password@example.test:443?security=tls&fp=chrome&insecure=1",
@@ -205,8 +207,6 @@ func TestHysteriaInvalidParameterNames(t *testing.T) {
 		{"hy2://password@example.test:443?minPacketSize=512", "minPacketSize"},
 		{"hy2://password@example.test:443?disable_sni=true", "disable_sni"},
 		{"hysteria://password@example.test:443?enable_tls=false", "enable_tls"},
-		{"hy2://password@example.test:443?connectionReceiveWindow=1024", "connectionReceiveWindow"},
-		{"hy2://password@example.test:443?keepalive=30", "keepalive"},
 		{"hysteria://password@example.test:443?fragment=1", "fragment"},
 	} {
 		s := one(t, test.text)

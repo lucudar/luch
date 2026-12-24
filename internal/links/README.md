@@ -115,7 +115,8 @@ not a port change. These Linux proxy tests do not establish Windows TUN/WFP.
   are honored only for server connections and exposed as
   `Security:"tls-insecure"` plus `Notes`:
   “Проверка сертификата отключена в ссылке: сервер могут подменить”.
-- URI/Clash `pinSHA256`/certificate fingerprint means SHA-256 over the **whole
+- URI/Clash `pcs` (v2rayN `BaseFmt.CertSha`), `pinSHA256`, `pin-sha256`/
+  certificate fingerprint means SHA-256 over the **whole
   DER certificate**, never its public key. Hex/colon-hex/base64 pin values are
   normalized. Xray uses scalar hex `pinnedPeerCertSha256`; explicit insecure
   cannot cancel the pin. Notes disclose its
@@ -123,6 +124,25 @@ not a port change. These Linux proxy tests do not establish Windows TUN/WFP.
   accepts SPKI pins, so full-certificate pins on HY1/TUIC/AnyTLS, or combined
   with sing-box-only HY2 options, remain Unsupported. Native JSON
   `certificate_public_key_sha256` stays SPKI with unchanged semantics.
+  All nonempty URI pin aliases are validated and compared after normalization;
+  disagreement is rejected with the parameter name, never its value. HY1 `pcs`
+  is rejected even with explicit insecure. URI pin aliases in native JSON
+  outbound/TLS/settings fields are rejected when nonempty rather than passed
+  to a core that might ignore them; exact empty strings are removed as no-ops.
+  Null, structured and other non-string aliases are rejected. Use that core's
+  native pin schema for actual certificate restrictions instead.
+- Hysteria compatibility parameters are classified by meaning, not generic
+  `min`/`max`/`connection`/`fast` prefixes. Empty unknown URI/Clash fields are
+  ignored, including security-looking names. Neutral `type=hysteria|hysteria2|
+  udp|tcp|raw`, `encryption=none`, `obfs=none`, `udp=1|true`, `fastopen=0|1`
+  do not change protocol, TLS verification or core selection. Known performance
+  hints (keepalive, BBR congestion control, receive windows, idle timeouts)
+  are ignored with value-free named notes. A hop interval without port ranges
+  is likewise ignored, but ranges supplied through `fm` make it active and
+  subject to the usual validation/conflict checks.
+  Nonempty ECH/VCN, SNI/TLS-disabling controls, UDP disablement, fragmentation,
+  incompatible transports/encryption and unknown certificate/pin/TLS/verification
+  fields remain Unsupported. Native JSON keeps its own schema and types.
 - HY1 requires bandwidth. Provider hints are retained; only missing directions
   fall back to **20 Mbps up / 50 Mbps down**, visibly disclosed in `Notes`.
   Core builders apply Settings overrides above provider hints and these defaults.

@@ -1,6 +1,7 @@
 package links
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/url"
 	"regexp"
@@ -8,11 +9,179 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"luch/internal/model"
 )
 
 const hyQUICFingerprintNote = "Отпечаток TLS из ссылки сохранён, но не применяется к QUIC Hysteria"
 
 var safeParameterName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,31}$`)
+var parameterWordBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+
+func hysteriaKey(key string) string {
+	return strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(key))
+}
+
+// URI aliases are not native core schema fields. Never leave a full-leaf pin
+// in an unknown JSON field that the core might ignore (or treat it as SPKI).
+func nativeHysteriaPinMetadata(s model.Server) (model.Server, bool) {
+	check := func(raw json.RawMessage) (json.RawMessage, string, bool) {
+		var o object
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if decoder.Decode(&o) != nil || o == nil {
+			return raw, "", false
+		}
+		kind := first(str(o["protocol"]), str(o["type"]))
+		if kind != "hysteria" && kind != "hysteria2" && kind != "hy" && kind != "hy2" {
+			return raw, "", false
+		}
+		changed := false
+		st := mapping(o["streamSettings"])
+		for _, container := range []object{o, mapping(o["settings"]), st, mapping(st["tlsSettings"]), mapping(st["hysteriaSettings"]), mapping(o["tls"])} {
+			keys := make([]string, 0, len(container))
+			for key := range container {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				if lower := hysteriaKey(key); lower == "pcs" || lower == "pinsha256" {
+					if value, ok := container[key].(string); ok && value == "" {
+						delete(container, key)
+						changed = true
+					} else {
+						return raw, key, false
+					}
+				}
+			}
+		}
+		if changed {
+			return marshal(o), "", true
+		}
+		return raw, "", false
+	}
+	for _, raw := range []*json.RawMessage{&s.Outbound, &s.SingBox} {
+		normalized, key, _ := check(*raw)
+		if key != "" {
+			s.Unsupported = parameterReason(key, "pin из URI не поддерживается в нативной схеме JSON")
+			return s, true
+		}
+		*raw = normalized
+	}
+	var full map[string]json.RawMessage
+	if json.Unmarshal(s.FullConfig, &full) == nil && full != nil {
+		var outbounds []json.RawMessage
+		_ = json.Unmarshal(full["outbounds"], &outbounds)
+		changed := false
+		for i, raw := range outbounds {
+			normalized, key, modified := check(raw)
+			if key != "" {
+				s.Unsupported = parameterReason(key, "pin из URI не поддерживается в нативной схеме JSON")
+				return s, true
+			}
+			outbounds[i] = normalized
+			changed = changed || modified
+		}
+		if changed {
+			full["outbounds"] = marshal(outbounds)
+			s.FullConfig = marshal(full)
+		}
+	}
+	return s, false
+}
+
+// Only explicitly understood no-op/performance options may be discarded.
+// In particular pcs is v2rayN's SHA256 of the complete leaf certificate,
+// not a public-key pin or harmless presentation metadata.
+func normalizeHysteriaParams(q url.Values, hy2 bool) (notes []string, badKey string) {
+	keys := make([]string, 0, len(q))
+	for key := range q {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		values := q[key]
+		// Empty unknown controls cannot change transport or trust. Leave fm
+		// to its JSON validator, which intentionally rejects an empty mask.
+		empty := true
+		for _, value := range values {
+			empty = empty && value == ""
+		}
+		if empty && key != "fm" {
+			q.Del(key)
+			continue
+		}
+		if len(values) != 1 {
+			return notes, key
+		}
+		value := values[0]
+		ignore, performance := false, false
+		switch hysteriaKey(key) {
+		case "type":
+			switch value {
+			case "hysteria", "hysteria2", "udp", "tcp", "raw":
+				ignore = true
+			default:
+				return notes, key
+			}
+		case "encryption":
+			if value != "none" {
+				return notes, key
+			}
+			ignore = true
+		case "obfs":
+			ignore = value == "none"
+		case "udp":
+			if value != "1" && value != "true" {
+				return notes, key
+			}
+			ignore = true
+		case "fastopen":
+			if value != "0" && value != "1" {
+				return notes, key
+			}
+			ignore = true
+		case "congestioncontrol":
+			if value != "bbr" {
+				return notes, key
+			}
+			ignore, performance = true, true
+		case "keepalive", "keepaliveinterval", "idle", "idletimeout", "maxidletimeout",
+			"connectionreceivewindow", "streamreceivewindow",
+			"initialconnectionreceivewindow", "maxconnectionreceivewindow",
+			"initialstreamreceivewindow", "maxstreamreceivewindow",
+			"recvwindowconn", "recvwindow", "receivewindow", "receiveconnectionwindow",
+			"receivestreamwindow", "sendwindow", "connectionwindow", "streamwindow":
+			ignore, performance = true, true
+		case "hopinterval":
+			if q.Get("mport") == "" && q.Get("ports") == "" && q.Get("fm") == "" {
+				ignore, performance = true, true
+			}
+		}
+		if ignore {
+			q.Del(key)
+			if performance {
+				notes = append(notes, parameterReason(key, "настройка производительности не применяется к подключению"))
+			}
+		}
+	}
+	canonical := ""
+	for _, key := range []string{"pinSHA256", "pin-sha256", "pcs"} {
+		if value := q.Get(key); value != "" {
+			pin, ok := certificatePin(value)
+			if !ok || canonical != "" && canonical != pin || !hy2 && key == "pcs" {
+				return notes, key
+			}
+			canonical = pin
+		}
+	}
+	if canonical != "" {
+		q.Set("pinSHA256", canonical)
+		q.Del("pin-sha256")
+		q.Del("pcs")
+	}
+	return notes, ""
+}
 
 func parameterReason(key, reason string) string {
 	if !safeParameterName.MatchString(key) {
@@ -33,17 +202,23 @@ func hysteriaMetadata(q url.Values, known map[string]bool) (notes []string, badK
 		if known[key] {
 			continue
 		}
-		lower := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "-", ""), "_", ""))
-		if lower == "ca" {
+		lower := hysteriaKey(key)
+		if q.Get(key) == "" {
+			q.Del(key)
+			continue
+		}
+		if lower == "ca" || lower == "pcs" || lower == "minpacketsize" || lower == "maxpacketsize" {
 			return notes, key
 		}
-		for _, control := range []string{"enable", "disable", "initial", "min", "max", "idle", "keepalive", "receive", "recv", "send", "timeout", "connect", "connection", "stream", "window", "heartbeat", "fragment", "rate", "retry", "rtt", "zero", "ack", "fec", "fast"} {
-			if strings.HasPrefix(lower, control) {
+		for _, sensitive := range []string{"tls", "cert", "pin", "verify", "verification", "sni", "obfs"} {
+			if strings.Contains(lower, sensitive) {
 				return notes, key
 			}
 		}
-		for _, sensitive := range []string{"tls", "cert", "pin", "sni", "peer", "obfs", "mask", "fm", "port", "hop", "auth", "password", "security", "insecure", "allow", "skip", "verify", "verification", "validation", "key", "host", "mode", "cipher", "token", "secret", "flow", "padding", "bandwidth", "speed", "brutal", "realm", "encryption", "network", "transport", "type", "protocol", "alpn", "fp", "fingerprint", "ech", "vcn", "up", "down", "bbr", "udp", "tcp", "quic", "server", "mux", "multiplex", "mtu", "congestion", "minpacket", "maxpacket"} {
-			if strings.HasPrefix(lower, sensitive) {
+		words := strings.FieldsFunc(strings.ToLower(parameterWordBoundary.ReplaceAllString(key, "${1}_${2}")), func(r rune) bool { return r == '-' || r == '_' })
+		for _, word := range words {
+			switch word {
+			case "sni", "peer", "obfs", "mask", "fm", "port", "ports", "hop", "auth", "password", "security", "insecure", "validation", "key", "host", "mode", "cipher", "token", "secret", "flow", "padding", "bandwidth", "speed", "brutal", "realm", "encryption", "network", "transport", "type", "protocol", "alpn", "fp", "fingerprint", "ech", "vcn", "up", "down", "bbr", "udp", "tcp", "quic", "server", "mux", "multiplex", "mtu", "congestion", "fragment", "heartbeat", "retry", "rtt", "zero", "ack", "fec":
 				return notes, key
 			}
 		}
