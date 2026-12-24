@@ -19,7 +19,11 @@ type BuildInput struct {
 	GeoDir    string // "" = no geo databases yet
 	TunName   string // "" = proxy mode
 	LogPath   string
-	ServerIP  string // sing-box server resolved before TUN (bypass rule)
+	// ServerIP: the server's address found before TUN (sing-box: bypass rule; Xray in TUN
+	// mode: dialled instead of the name, SNI/Host stay). ServerIPs: every name of the server
+	// found (its address and a separate XHTTP download server), name -> IP.
+	ServerIP  string
+	ServerIPs map[string]string
 }
 
 // GeoURLs is where a profile's databases come from.

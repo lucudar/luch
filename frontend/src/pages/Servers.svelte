@@ -46,7 +46,7 @@
   });
 
   function pick(id: string) { void app.saveSettings({ serverID: id }); }
-  function connectTo(id: string) { pick(id); void app.connect(id); }
+  function connectTo(id: string) { void app.connectTo(id); }
 
   async function refresh() { app.subs = await api.ListSubscriptions(); await app.loadServers(); }
   async function added() { url = ''; app.adding = false; await refresh(); void app.probeAll(''); }

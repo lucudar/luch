@@ -97,6 +97,9 @@ type Options struct {
 	// connecting (default tunCheck: system DNS + HTTPS through the default route).
 	TunCheck        func(ctx context.Context, timeout time.Duration) error
 	TunCheckTimeout time.Duration // default 15 s
+	// KeepServerNames (Windows check only): TUN connections leave server names to the core
+	// to resolve, as up to 0.3.2, to measure the difference. Off in the client.
+	KeepServerNames bool
 	// UIReadyFile, when set (Windows check only), gets a line once the window's page has
 	// called GetStatus: proof that WebView2, the page and the Go bindings work together.
 	UIReadyFile string
@@ -125,6 +128,8 @@ type App struct {
 	usage   *usage.Book
 
 	connectMu sync.Mutex // one Connect/Disconnect/switch at a time
+	pendMu    sync.Mutex
+	pend      *pendingConnect // the Connect in progress, if any
 	uiReady   sync.Once
 	bg        context.Context
 	bgCancel  context.CancelFunc
@@ -690,9 +695,14 @@ func (a *App) SaveSettings(s model.Settings) error {
 		a.opt.OnSettings(old, s)
 	}
 	if connected && connectionShapeChanged(old, s) {
+		// Only another server chosen: the same as Connect(server), which a click on a server
+		// also calls; both together give one connection, not two in a row.
+		same := old
+		same.ServerID = s.ServerID
+		force := connectionShapeChanged(same, s)
 		go func() {
 			a.logf("app", "настройки изменились, переподключаюсь")
-			if err := a.Connect(s.ServerID); err != nil {
+			if err := a.connect(s.ServerID, force); err != nil {
 				a.logf("app", "переподключение: %v", err)
 			}
 		}()

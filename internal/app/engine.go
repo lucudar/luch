@@ -142,10 +142,94 @@ func (a *App) step(state, code, text string) {
 	})
 }
 
+// pendingConnect is a Connect in progress. A Connect to another server and Disconnect
+// cancel it at once instead of waiting for it (0.3.2 queued them on connectMu: a click on a
+// server connected, then the queued second Connect tore that connection down and started
+// over); a Connect to the same server waits for it and shares its result.
+type pendingConnect struct {
+	serverID string
+	cancel   context.CancelFunc
+	done     chan struct{}
+	err      error
+	// cancelled: a newer Connect or Disconnect took over; this attempt ends quietly.
+	cancelled bool
+}
+
 // Connect turns the VPN on. serverID "" means auto: the server is chosen by real traffic.
-func (a *App) Connect(serverID string) error {
+// Already connected (or connecting) to this server: nothing restarts.
+func (a *App) Connect(serverID string) error { return a.connect(serverID, false) }
+
+// connect: force restarts even a connection to the same server (settings changed).
+func (a *App) connect(serverID string, force bool) error {
+	a.pendMu.Lock()
+	if p := a.pend; p != nil {
+		if p.serverID == serverID && !force {
+			a.pendMu.Unlock()
+			a.logf("app", "подключение к этому серверу уже идёт")
+			<-p.done
+			a.pendMu.Lock()
+			err := p.err
+			a.pendMu.Unlock()
+			return err
+		}
+		p.cancelled = true
+		p.cancel()
+		a.logf("app", "отменяю идущее подключение")
+	} else if !force && a.alreadyOn(serverID) {
+		a.pendMu.Unlock()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(a.ctx())
+	p := &pendingConnect{serverID: serverID, cancel: cancel, done: make(chan struct{})}
+	a.pend = p
+	a.pendMu.Unlock()
+
+	err := a.connectAttempt(p, ctx, cancel, serverID)
+
+	a.pendMu.Lock()
+	if a.pend == p {
+		a.pend = nil
+	}
+	if p.cancelled {
+		err = nil // replaced or switched off: not an error for the person
+	}
+	p.err = err
+	a.pendMu.Unlock()
+	close(p.done)
+	return err
+}
+
+// alreadyOn: connected and working on serverID ("" = auto), nothing to do.
+func (a *App) alreadyOn(serverID string) bool {
+	a.mu.Lock()
+	c := a.conn
+	state := a.status.State
+	a.mu.Unlock()
+	if c == nil || c.ctx.Err() != nil || state != model.StateOn || c.isDead() {
+		return false
+	}
+	if serverID == "" {
+		return c.auto
+	}
+	c.mu.Lock()
+	id := c.server.ID
+	c.mu.Unlock()
+	return !c.auto && id == serverID
+}
+
+func (a *App) isCancelled(p *pendingConnect) bool {
+	a.pendMu.Lock()
+	defer a.pendMu.Unlock()
+	return p.cancelled
+}
+
+func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel context.CancelFunc, serverID string) error {
 	a.connectMu.Lock()
 	defer a.connectMu.Unlock()
+	if ctx.Err() != nil {
+		cancel()
+		return ctx.Err() // replaced or switched off while waiting: nothing was started
+	}
 	a.disconnectLocked(false)
 
 	a.mu.Lock()
@@ -155,11 +239,18 @@ func (a *App) Connect(serverID string) error {
 	a.saveLocked()
 	a.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(a.ctx())
 	c := &connection{ctx: ctx, cancel: cancel, auto: serverID == "", mode: settings.Mode}
+	var tried model.Server
 	fail := func(err error) error {
 		cancel()
 		a.teardown(c, false)
+		if tried.Address != "" {
+			a.resolve.forget(a.dialHosts(tried)...) // look the name up again next time
+		}
+		if a.isCancelled(p) {
+			a.logf("app", "подключение отменено")
+			return err
+		}
 		a.setStatus(func(s *model.Status) {
 			s.State = model.StateError
 			s.Step = stepOf(err, StepCore)
@@ -176,7 +267,7 @@ func (a *App) Connect(serverID string) error {
 
 	if c.mode == "tun" {
 		c.bindIface = prober.DefaultInterface(tunName())
-		a.resolve.warm(ctx, a.servers(""))
+		a.warmServers(ctx)
 		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tunPrefixes()})
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
@@ -216,6 +307,7 @@ func (a *App) Connect(serverID string) error {
 	if err != nil {
 		return fail(atStep(StepServer, err))
 	}
+	tried = server
 	if err := a.startOn(c, server); err != nil {
 		return fail(atStep(StepCore, err))
 	}
@@ -284,8 +376,20 @@ func (a *App) Connect(serverID string) error {
 	return nil
 }
 
-// Disconnect turns the VPN off and always opens the network.
+// Disconnect turns the VPN off and always opens the network. A Connect in progress is
+// cancelled at once, and so is a running switch or restart, so the button works right away.
 func (a *App) Disconnect() error {
+	a.pendMu.Lock()
+	if p := a.pend; p != nil {
+		p.cancelled = true
+		p.cancel()
+	}
+	a.pendMu.Unlock()
+	a.mu.Lock()
+	if c := a.conn; c != nil {
+		c.cancel()
+	}
+	a.mu.Unlock()
 	a.connectMu.Lock()
 	defer a.connectMu.Unlock()
 	a.disconnectLocked(true)
@@ -516,6 +620,12 @@ func (a *App) startOn(c *connection, server model.Server) error {
 		SocksPort: c.socksPort, HTTPPort: c.httpPort, User: c.user, Pass: c.pass, APIPort: c.apiPort}
 	if sb != nil {
 		in.ServerIP = sb.serverIP
+	} else if c.mode == "tun" && !a.opt.KeepServerNames {
+		in.ServerIP, in.ServerIPs = a.serverIPs(c.ctx, server)
+	} else if len(a.dialHosts(server)) > 0 {
+		a.logf("app", "адрес сервера задан именем: его ищет ядро")
+	} else {
+		a.logf("app", "адрес сервера задан IP: имя искать не нужно")
 	}
 	if ready {
 		in.GeoDir = geoDir
@@ -847,6 +957,7 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 		_ = oldSB.inst.Stop()
 	}
 	if err := a.startOn(c, server); err != nil {
+		a.resolve.forget(a.dialHosts(server)...)
 		return err
 	}
 	if c.mode == "tun" {
@@ -868,6 +979,7 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 			if sb != nil {
 				_ = sb.inst.Stop()
 			}
+			a.resolve.forget(a.dialHosts(server)...)
 			return fmt.Errorf("TUN после перезапуска ядра не пропустил трафик за %d с: %w", int(a.opt.TunCheckTimeout.Seconds()), err)
 		}
 	}

@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|window|cleanup|marker")
+	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|window|cleanup|marker")
 	coreDir  = flag.String("core", "", "folder with xray.exe, wintun.dll, sing-box.exe used by the client")
 	outDir   = flag.String("out", "wincheck-out", "logs and results")
 	exePath  = flag.String("exe", "", "Luch.exe (window step)")
@@ -138,6 +138,8 @@ func main() {
 			benchStep()
 		case "hysteria":
 			hysteriaStep()
+		case "dnsname":
+			dnsNameStep()
 		default:
 			fail("args", "unknown step %q", *step)
 		}
@@ -173,6 +175,10 @@ type harness struct {
 	// close shuts the engine down and removes its data folder (also run at cleanup).
 	close func()
 }
+
+// keepServerNames: the next harness lets the core resolve server names (as 0.3.2), for the
+// "before" half of the dnsname step.
+var keepServerNames bool
 
 // buildHook, when set, rewrites every core config the engine builds (bench variants).
 var buildHook func(cfg []byte) []byte
@@ -284,7 +290,8 @@ func newHarness(mode string, killSwitch bool) *harness {
 				}
 			}
 		},
-		NetworkID: func() string { return "wincheck" },
+		NetworkID:       func() string { return "wincheck" },
+		KeepServerNames: keepServerNames,
 	})
 	if err != nil {
 		panic(err)

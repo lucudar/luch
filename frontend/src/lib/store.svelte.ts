@@ -1,5 +1,6 @@
 import { api, isMock } from './api';
 import { splitLogLine } from './format';
+import { connectToServer } from './connect';
 import type {
   CoreInfo, ImportRequest, LogLine, Probe, ProcessInfo, RoutingProfile, Server, Settings, SiteCheck, Status, Subscription, UsageDay,
 } from './types';
@@ -187,7 +188,13 @@ class AppState {
   }
 
   connect(serverID = this.settings?.serverID ?? '') { this.adminError = ''; return this.run('connect', () => api.Connect(serverID)); }
-  disconnect() { return this.run('connect', () => api.Disconnect()); }
+  /** One click on a server: one Connect in Go (see connect.ts). */
+  connectTo(id: string) {
+    const r = connectToServer(this.settings, id, (x) => this.connect(x));
+    this.settings = r.settings;
+    return r.result;
+  }
+  disconnect() { return this.run('disconnect', () => api.Disconnect()); }
   toggle() {
     const s = this.status.state;
     return s === 'off' || s === 'error' ? this.connect() : this.disconnect();

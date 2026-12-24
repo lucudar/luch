@@ -99,6 +99,9 @@ type tunTimeline struct {
 	start               time.Time
 	adapter, dns, https time.Duration // since start; 0 = not reached
 	dnsSends, attempts  int
+	// firstAsk: when the first DNS query went out; the TUN's DNS answers through the server,
+	// so first answer minus first query is how long the first connection to it took.
+	firstAsk time.Time
 }
 
 func (t *tunTimeline) line(err error) string {
@@ -110,6 +113,11 @@ func (t *tunTimeline) line(err error) string {
 	}
 	s := fmt.Sprintf("адаптер с адресом: %s, ответ DNS: %s (отправок запроса: %d), HTTPS через адаптер: %s, попыток: %d",
 		ms(t.adapter), ms(t.dns), t.dnsSends, ms(t.https), t.attempts)
+	if t.dns > 0 && !t.firstAsk.IsZero() {
+		if first := t.start.Add(t.dns).Sub(t.firstAsk); first >= 0 {
+			s += fmt.Sprintf("; первое соединение через сервер (DNS через туннель): %d мс", first.Milliseconds())
+		}
+	}
 	if err != nil {
 		return fmt.Sprintf("проверка TUN не прошла за %d мс: %s", time.Since(t.start).Milliseconds(), s)
 	}
@@ -168,6 +176,9 @@ func pollWait(seen bool) time.Duration {
 
 func (p tunProbe) once(ctx context.Context, t tunTarget, tl *tunTimeline) error {
 	qctx, qc := context.WithTimeout(ctx, 3*time.Second)
+	if tl.firstAsk.IsZero() {
+		tl.firstAsk = time.Now()
+	}
 	sends, err := dnsAsk(qctx, p.dns, t.host, dnsResend)
 	qc()
 	tl.dnsSends += sends
@@ -217,10 +228,12 @@ func (p tunProbe) once(ctx context.Context, t tunTarget, tl *tunTimeline) error 
 	return nil
 }
 
-// dnsAsk sends an A query for name over UDP to server and waits for an answer with the
-// same random ID, sending the same query again every resend (as resolvers retransmit) until
-// ctx ends. Any answer counts (also "no such name"): the point is that DNS answers. sends
-// is how many times the query went out.
+// dnsAsk sends an A query for name over UDP to server and waits for a real answer: the name
+// exists or does not (NOERROR, NXDOMAIN). A failure answer (SERVFAIL, REFUSED...) is not one:
+// Xray gives SERVFAIL when its own lookup through the server timed out (8 s), and 0.3.2
+// counted that as "DNS answered". Unanswered or failed, the query is sent again every resend,
+// each time under a new name: Xray merges identical questions into one lookup for up to 8 s,
+// so the same name again would only wait on the stuck one. sends is how many went out.
 func dnsAsk(ctx context.Context, server, name string, resend time.Duration) (sends int, err error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "udp", server)
@@ -232,16 +245,11 @@ func dnsAsk(ctx context.Context, server, name string, resend time.Duration) (sen
 	if !ok {
 		end = time.Now().Add(3 * time.Second)
 	}
-	var id [2]byte
-	_, _ = rand.Read(id[:])
-	q := []byte{id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}
-	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
-		q = append(q, byte(len(label)))
-		q = append(q, label...)
-	}
-	q = append(q, 0, 0, 1, 0, 1)
+	ids := map[[2]byte]bool{}
+	failed := -1 // last failure code seen
 	b := make([]byte, 1500)
 	for {
+		q := dnsQuestion(name, sends, ids)
 		if _, err := c.Write(q); err != nil {
 			return sends, err
 		}
@@ -258,16 +266,66 @@ func dnsAsk(ctx context.Context, server, name string, resend time.Duration) (sen
 				if errors.As(err, &ne) && ne.Timeout() && time.Now().Before(end) && ctx.Err() == nil {
 					break // send again
 				}
+				if failed >= 0 {
+					return sends, fmt.Errorf("сервер DNS отвечает ошибкой %s", rcodeName(failed))
+				}
 				if ctx.Err() != nil {
 					return sends, ctx.Err()
 				}
 				return sends, err
 			}
-			if n >= 12 && b[0] == id[0] && b[1] == id[1] && b[2]&0x80 != 0 {
+			if n < 12 || !ids[[2]byte{b[0], b[1]}] || b[2]&0x80 == 0 {
+				continue
+			}
+			switch rc := int(b[3] & 0x0f); rc {
+			case 0, 3: // NOERROR, NXDOMAIN
 				return sends, nil
+			default:
+				failed = rc
+			}
+			if time.Now().Before(end) && ctx.Err() == nil {
+				_ = c.SetReadDeadline(time.Now()) // a failure: ask again at once, under a new name
 			}
 		}
 	}
+}
+
+// dnsQuestion builds the n-th query: the name itself first, then fresh names under it.
+func dnsQuestion(name string, n int, ids map[[2]byte]bool) []byte {
+	var id [2]byte
+	for {
+		_, _ = rand.Read(id[:])
+		if !ids[id] {
+			break
+		}
+	}
+	ids[id] = true
+	q := []byte{id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	name = strings.TrimSuffix(name, ".")
+	if n > 0 {
+		var r [4]byte
+		_, _ = rand.Read(r[:])
+		name = fmt.Sprintf("luch%x.%s", r, name)
+	}
+	for _, label := range strings.Split(name, ".") {
+		q = append(q, byte(len(label)))
+		q = append(q, label...)
+	}
+	return append(q, 0, 0, 1, 0, 1)
+}
+
+func rcodeName(rc int) string {
+	switch rc {
+	case 1:
+		return "FORMERR"
+	case 2:
+		return "SERVFAIL"
+	case 4:
+		return "NOTIMP"
+	case 5:
+		return "REFUSED"
+	}
+	return fmt.Sprintf("RCODE %d", rc)
 }
 
 func shortNetErr(err error) string {

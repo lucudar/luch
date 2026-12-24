@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox hysteria window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname window"
 
 permissions:
   contents: read
@@ -23,7 +23,7 @@ env:
 jobs:
   check:
     runs-on: windows-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -109,6 +109,12 @@ jobs:
         timeout-minutes: 6
         continue-on-error: true
         run: ./wincheck.exe -step hysteria -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+
+      - name: Server by name, dead first DNS (TUN, VLESS and Hysteria 2; before/after)
+        if: always() && contains(github.event.inputs.steps, 'dnsname')
+        timeout-minutes: 10
+        continue-on-error: true
+        run: ./wincheck.exe -step dnsname -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')
