@@ -450,6 +450,16 @@ func dnsFailureDetails(when string) {
 	file := filepath.Join(*outDir, fmt.Sprintf("wfp-netevents-%d.xml", dnsFailures))
 	out, err := cmdOut("netsh", "wfp", "show", "netevents", "file="+file)
 	logf("details (%s): WFP events in %s: %v %s", when, file, err, out)
+	// Which filter dropped it: the events name only a filter id; the filters (with their
+	// names, "Xray TUN: ..." or "Luch kill switch") are dumped right away, while they exist.
+	ffile := filepath.Join(*outDir, fmt.Sprintf("wfp-filters-%d.xml", dnsFailures))
+	out, err = cmdOut("netsh", "wfp", "show", "filters", "file="+ffile)
+	logf("details (%s): WFP filters in %s: %v %s", when, ffile, err, out)
+	// The route and interfaces Windows uses for the TUN's DNS now.
+	r, _ := ps(fmt.Sprintf("Find-NetRoute -RemoteIPAddress %s -ErrorAction SilentlyContinue | Format-List InterfaceAlias,InterfaceIndex,IPAddress,DestinationPrefix,NextHop,RouteMetric | Out-String -Width 200", tunDNS()))
+	logf("details (%s): route to %s: %s", when, tunDNS(), oneLine(r))
+	r, _ = ps("Get-NetIPInterface -ErrorAction SilentlyContinue | Where-Object { $_.ConnectionState -eq 'Connected' } | Format-Table ifIndex,InterfaceAlias,AddressFamily,InterfaceMetric,WeakHostSend,WeakHostReceive -AutoSize | Out-String -Width 200")
+	logf("details (%s): interfaces:\n%s", when, r)
 }
 
 func checkTunUp(srv *testServer, phys string, bound *net.Dialer, sing bool) {
