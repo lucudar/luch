@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -102,6 +103,9 @@ type Options struct {
 	// KeepServerNames (Windows check only): TUN connections leave server names to the core
 	// to resolve, as up to 0.3.2, to measure the difference. Off in the client.
 	KeepServerNames bool
+	// UsedNets lists the networks and routes of this computer, to pick a free TUN subnet
+	// (default: interface addresses and, on Windows, the route table; tests fake it).
+	UsedNets func() []netip.Prefix
 	// UIReadyFile, when set (Windows check only), gets a line once the window's page has
 	// called GetStatus: proof that WebView2, the page and the Go bindings work together.
 	UIReadyFile string
@@ -136,7 +140,9 @@ type App struct {
 	wantOn    bool            // the last click was Connect (pendMu): restarts only then
 	closing   bool            // Shutdown began (pendMu): no new connections
 	warmMu    sync.Mutex      // one background address search at a time
-	warmWG    sync.WaitGroup  // background address searches running (tests wait on it)
+	tunMu     sync.Mutex
+	tunNow    tunNet         // TUN addressing of the current/last TUN connection (tunMu)
+	warmWG    sync.WaitGroup // background address searches running (tests wait on it)
 	uiReady   sync.Once
 	bg        context.Context
 	bgCancel  context.CancelFunc
@@ -188,6 +194,9 @@ func New(o Options) (*App, error) {
 	if o.TunCheckTimeout == 0 {
 		o.TunCheckTimeout = 15 * time.Second
 	}
+	if o.UsedNets == nil {
+		o.UsedNets = func() []netip.Prefix { return usedNets(tunName()) }
+	}
 	if o.NetworkID == nil {
 		o.NetworkID = prober.NetworkID
 	}
@@ -206,10 +215,10 @@ func New(o Options) (*App, error) {
 			return nil, err
 		}
 	}
-	a := &App{opt: o, store: st, logs: newLogRing(3000), redact: NewRedactor(nil)}
+	a := &App{opt: o, store: st, logs: newLogRing(3000), redact: NewRedactor(nil), tunNow: defaultTunNet()}
 	if defaultTunCheck {
 		a.opt.TunCheck = func(ctx context.Context, d time.Duration) error {
-			return tunCheck(ctx, d, func(l string) { a.logf("app", "%s", l) })
+			return tunCheck(ctx, d, a.curTun(), func(l string) { a.logf("app", "%s", l) })
 		}
 	}
 	a.logs.redact = a.redact.Redact
@@ -1108,6 +1117,9 @@ func (a *App) ExportDiagnostics() (string, error) {
 		c.mu.Lock()
 		fmt.Fprintf(&b, "Подключение: режим=%s ядро=%s sing-box=%v фрагментация=%v интерфейс=%q переключений=%d\n",
 			c.mode, nameOr(c.server.Core, "xray"), c.sb != nil, c.fragment, c.bindIface, c.switchN)
+		if c.mode == "tun" {
+			fmt.Fprintf(&b, "Подсети TUN: %s\n", a.curTun())
+		}
 		c.mu.Unlock()
 		if c.elev != nil {
 			fmt.Fprintf(&b, "Kill switch (наши фильтры WFP): закрыто=%v\n", c.elev.Guard().Blocked())

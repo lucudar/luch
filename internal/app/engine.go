@@ -291,7 +291,8 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	if c.mode == "tun" {
 		c.bindIface = prober.DefaultInterface(tunName())
 		a.warmServers(ctx, serverID)
-		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tunPrefixes()})
+		tn := a.chooseTun()
+		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes()})
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
 			cancel()
@@ -341,15 +342,21 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		// rolled back (adapter, routes and filters go with the core and our WFP session)
 		// and the reason is shown.
 		a.step(model.StateConnecting, StepCheck, "Проверяю, что трафик программ идёт через TUN")
-		if err := a.opt.TunCheck(ctx, a.opt.TunCheckTimeout); err != nil {
+		if err := a.checkTun(ctx, c); err != nil {
 			a.logf("app", "TUN не пропустил трафик, откатываю: %v", err)
+			if cd := (errCoreDied{}); errors.As(err, &cd) {
+				return fail(atStep(StepCore, fmt.Errorf("%w. Всё отключено, интернет работает как до подключения", cd)))
+			}
 			return fail(atStep(StepCheck, fmt.Errorf("TUN поднялся, но трафик через него не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения; режим «Системный прокси» должен работать", int(a.opt.TunCheckTimeout.Seconds()), err)))
 		}
 		// A sing-box session with the kill switch is held closed by our own filters; they go
 		// on now that the adapter exists, and the tunnel must still carry traffic under them.
 		if a.sessionGuard(c) {
-			if err := a.opt.TunCheck(ctx, a.opt.TunCheckTimeout); err != nil {
+			if err := a.checkTun(ctx, c); err != nil {
 				a.logf("app", "kill switch закрыл и туннель, откатываю: %v", err)
+				if cd := (errCoreDied{}); errors.As(err, &cd) {
+					return fail(atStep(StepCore, fmt.Errorf("%w. Всё отключено, интернет работает как до подключения", cd)))
+				}
 				return fail(atStep(StepCheck, fmt.Errorf("с включённым kill switch трафик через TUN не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения", int(a.opt.TunCheckTimeout.Seconds()), err)))
 			}
 		}
@@ -693,6 +700,9 @@ func (a *App) startOn(c *connection, server model.Server) error {
 		in.TunName = tunName()
 	}
 	cfg, err := a.opt.Deps.Build(in)
+	if err == nil && in.TunName != "" {
+		cfg, err = withTunNet(cfg, a.curTun())
+	}
 	if err != nil {
 		stopSB()
 		return fmt.Errorf("не удалось собрать конфиг: %w", err)
@@ -1024,7 +1034,7 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 		// traffic really goes through the new adapter. Our filters let the TUN's own
 		// addresses through, so this check works while the switch is closed.
 		a.step(model.StateSwitching, StepCheck, "Проверяю, что трафик программ идёт через TUN")
-		if err := a.opt.TunCheck(c.ctx, a.opt.TunCheckTimeout); err != nil {
+		if err := a.checkTun(c.ctx, c); err != nil {
 			c.mu.Lock()
 			inst, st, sb := c.inst, c.stats, c.sb
 			c.inst, c.stats, c.sb = nil, nil, nil
@@ -1039,6 +1049,9 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 				_ = sb.inst.Stop()
 			}
 			a.resolve.forget(a.dialHosts(server)...)
+			if cd := (errCoreDied{}); errors.As(err, &cd) {
+				return fmt.Errorf("TUN после перезапуска ядра: %w", cd)
+			}
 			return fmt.Errorf("TUN после перезапуска ядра не пропустил трафик за %d с: %w", int(a.opt.TunCheckTimeout.Seconds()), err)
 		}
 	}

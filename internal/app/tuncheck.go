@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"luch/internal/xrayconf"
 )
 
 // tunTarget is one check: a name (asked from the TUN's DNS server) and an HTTPS URL for it.
@@ -52,10 +50,6 @@ type tunProbe struct {
 // answer made connecting take 7-9 s on a real PC.
 var dnsResend = 250 * time.Millisecond
 
-func tunPrefixes() []netip.Prefix {
-	return []netip.Prefix{netip.MustParsePrefix(xrayconf.TunAddr4).Masked(), netip.MustParsePrefix(xrayconf.TunAddr6).Masked()}
-}
-
 // adapterUp: an interface named name with an address in local.
 func adapterUp(name string, local []netip.Prefix) func() bool {
 	return func() bool {
@@ -88,9 +82,9 @@ func inPrefixes(a netip.Addr, ps []netip.Prefix) bool {
 }
 
 // tunCheck is Options.TunCheck by default; report gets the timeline.
-func tunCheck(ctx context.Context, timeout time.Duration, report func(string)) error {
-	local := tunPrefixes()
-	p := tunProbe{adapterUp: adapterUp(tunName(), local), local: local, dns: net.JoinHostPort(xrayconf.TunDNS4, "53"), targets: tunCheckTargets, report: report}
+func tunCheck(ctx context.Context, timeout time.Duration, tn tunNet, report func(string)) error {
+	local := tn.prefixes()
+	p := tunProbe{adapterUp: adapterUp(tunName(), local), local: local, dns: net.JoinHostPort(tn.dns4().String(), "53"), targets: tunCheckTargets, report: report}
 	return p.run(ctx, timeout)
 }
 

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -251,10 +252,72 @@ func waitFor(d time.Duration, f func() bool) bool {
 	}
 }
 
+// TUN subnets: since 0.3.3 Luch picks a free one per connect (172.19.0.0/30 first), so the
+// checks read it from the adapter. seenTun keeps every prefix seen on it: checks after
+// "disconnect" still know what the tunnel's addresses were.
+var (
+	seenMu  sync.Mutex
+	seenTun = []netip.Prefix{netip.MustParsePrefix("172.19.0.0/30"), netip.MustParsePrefix("fdfe:dcba:9876::/126")}
+)
+
+// tunAddrs: the Luch adapter's own addresses now (with prefix length), recorded in seenTun.
+func tunAddrs() []netip.Prefix {
+	ifc, err := net.InterfaceByName(tunName)
+	if err != nil {
+		return nil
+	}
+	addrs, _ := ifc.Addrs()
+	var out []netip.Prefix
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil || p.Addr().IsLinkLocalUnicast() {
+			continue
+		}
+		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits())
+		out = append(out, p)
+		seenMu.Lock()
+		known := false
+		for _, s := range seenTun {
+			known = known || s == p.Masked()
+		}
+		if !known {
+			seenTun = append(seenTun, p.Masked())
+		}
+		seenMu.Unlock()
+	}
+	return out
+}
+
+// tunAddr4: the adapter's IPv4 address (invalid if none).
+func tunAddr4() netip.Prefix {
+	for _, p := range tunAddrs() {
+		if p.Addr().Is4() {
+			return p
+		}
+	}
+	return netip.Prefix{}
+}
+
+// tunDNS: the TUN's DNS server, the on-link peer right after the adapter's address.
+func tunDNS() string {
+	if p := tunAddr4(); p.IsValid() {
+		return p.Addr().Next().String()
+	}
+	return "172.19.0.2"
+}
+
 func inTunNet(local string) bool {
 	ap, err := netip.ParseAddrPort(local)
 	if err != nil {
 		return false
 	}
-	return netip.MustParsePrefix("172.19.0.0/30").Contains(ap.Addr().Unmap()) || netip.MustParsePrefix("fdfe:dcba:9876::/126").Contains(ap.Addr())
+	tunAddrs()
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	for _, p := range seenTun {
+		if p.Contains(ap.Addr().Unmap()) {
+			return true
+		}
+	}
+	return false
 }

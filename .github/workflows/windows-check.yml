@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy window"
 
 permissions:
   contents: read
@@ -115,6 +115,12 @@ jobs:
         timeout-minutes: 14
         continue-on-error: true
         run: ./wincheck.exe -step dnsname -core "$PWD/app/core" -out wincheck-out -deadline 720s; exit $LASTEXITCODE
+
+      - name: TUN with 172.19.0.1 taken by another adapter (Xray and sing-box)
+        if: always() && contains(github.event.inputs.steps, 'tunbusy')
+        timeout-minutes: 8
+        continue-on-error: true
+        run: ./wincheck.exe -step tunbusy -core "$PWD/app/core" -out wincheck-out -deadline 420s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')

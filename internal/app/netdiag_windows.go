@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -73,10 +74,31 @@ func netDiag() string {
 		if keep && t != "" && !strings.HasPrefix(t, "====") {
 			f := strings.Fields(t)
 			// Default and TUN routes are what matters; skip the long per-host tail.
-			if strings.Contains(t, "0.0.0.0          0.0.0.0") || strings.HasPrefix(t, "IPv") || strings.Contains(t, "::/0") || strings.Contains(t, "172.19.0.") || (len(f) > 0 && strings.HasSuffix(f[0], ":")) {
+			if strings.Contains(t, "0.0.0.0          0.0.0.0") || strings.HasPrefix(t, "IPv") || strings.Contains(t, "::/0") || tunRoute(f) || (len(f) > 0 && strings.HasSuffix(f[0], ":")) {
 				b.WriteString("  " + t + "\n")
 			}
 		}
 	}
 	return b.String()
+}
+
+// tunRoute: a route print line for one of the TUN's possible subnets.
+func tunRoute(f []string) bool {
+	if len(f) == 0 {
+		return false
+	}
+	dst := f[0]
+	if i := strings.IndexByte(dst, '/'); i > 0 {
+		dst = dst[:i]
+	}
+	a, err := netip.ParseAddr(dst)
+	if err != nil {
+		return false
+	}
+	for _, p := range append(append([]netip.Prefix{}, TunCandidates4...), TunCandidates6...) {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
 }

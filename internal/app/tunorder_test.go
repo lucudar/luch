@@ -68,7 +68,7 @@ func TestTunProbe(t *testing.T) {
 	}
 
 	bypass := base
-	bypass.local = tunPrefixes()
+	bypass.local = defaultTunNet().prefixes()
 	if err := bypass.run(ctx, 1500*time.Millisecond); err == nil || !strings.Contains(err.Error(), "мимо TUN") {
 		t.Fatalf("connection from a non-TUN address must fail as a bypass, got %v", err)
 	}
@@ -97,9 +97,9 @@ func TestTunProbe(t *testing.T) {
 		t.Fatal("passed before the adapter existed")
 	}
 
-	// The real prefixes match what xrayconf gives the adapter, and the DNS peer is inside.
-	if !inPrefixes(netip.MustParseAddr(xrayconf.TunDNS4), tunPrefixes()) || !inPrefixes(netip.MustParseAddr(xrayconf.TunDNS6), tunPrefixes()) ||
-		!inPrefixes(netip.MustParsePrefix(xrayconf.TunAddr4).Addr(), tunPrefixes()) {
+	// The default prefixes match what xrayconf gives the adapter, and the DNS peer is inside.
+	if p := defaultTunNet().prefixes(); !inPrefixes(netip.MustParseAddr(xrayconf.TunDNS4), p) || !inPrefixes(netip.MustParseAddr(xrayconf.TunDNS6), p) ||
+		!inPrefixes(netip.MustParsePrefix(xrayconf.TunAddr4).Addr(), p) {
 		t.Fatal("TUN prefixes do not match xrayconf")
 	}
 }

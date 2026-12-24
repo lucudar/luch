@@ -35,8 +35,8 @@ func fallbackBuild(in BuildInput) ([]byte, error) {
 	if in.TunName != "" {
 		inbounds = append(inbounds, map[string]any{"tag": "tun-in", "port": 0, "protocol": "tun",
 			"settings": map[string]any{"name": in.TunName, "mtu": 1500,
-				"gateway":                []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
-				"dns":                    []string{"172.19.0.2"},
+				"gateway":                []string{defaultTunNet().addr4.String(), defaultTunNet().addr6.String()},
+				"dns":                    []string{defaultTunNet().dns4().String()},
 				"autoSystemRoutingTable": []string{"0.0.0.0/0", "::/0"},
 				"autoOutboundsInterface": "auto"},
 			"sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}})

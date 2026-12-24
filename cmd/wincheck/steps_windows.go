@@ -426,7 +426,7 @@ func tunNow(srv *testServer, when string) {
 	_, local, err := fetch(targetIP, nil, nil)
 	expect(err == nil && inTunNet(local), "HTTPS through TUN at once, "+when, "local %s, %v", local, err)
 	expect(waitFor(3*time.Second, func() bool { return srv.sawAfter(mark, "1.1.1.1") }), "test server saw it, "+when, "")
-	err = dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, "172.19.0.2:53", "example.com")
+	err = dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, net.JoinHostPort(tunDNS(), "53"), "example.com")
 	expect(err == nil, "DNS through TUN at once, "+when, "%v", err)
 	if err != nil {
 		dnsFailureDetails(when)
@@ -444,7 +444,7 @@ func dnsFailureDetails(when string) {
 	dnsFailures++
 	for _, name := range []string{"example.com", fmt.Sprintf("luch-check-%d.example.org", time.Now().UnixNano()%1e6)} {
 		t := time.Now()
-		err := dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, "172.19.0.2:53", name)
+		err := dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, net.JoinHostPort(tunDNS(), "53"), name)
 		logf("details (%s): DNS %s again: %v in %v", when, name, err, time.Since(t).Round(time.Microsecond))
 	}
 	file := filepath.Join(*outDir, fmt.Sprintf("wfp-netevents-%d.xml", dnsFailures))
@@ -459,7 +459,7 @@ func checkTunUp(srv *testServer, phys string, bound *net.Dialer, sing bool) {
 	expect(strings.Contains(routes, "0.0.0.0/0"), "IPv4 default route into TUN", "%s", oneLine(routes))
 	expect(strings.Contains(routes, "::/0"), "IPv6 default route into TUN", "%s", oneLine(routes))
 	dns, _ := ps(fmt.Sprintf("(Get-DnsClientServerAddress -InterfaceAlias '%s' -ErrorAction SilentlyContinue).ServerAddresses -join ' '", tunName))
-	expect(strings.Contains(dns, "172.19.0.2"), "DNS server on TUN", "%s", oneLine(dns))
+	expect(strings.Contains(dns, tunDNS()), "DNS server on TUN", "%s (want %s)", oneLine(dns), tunDNS())
 	_, local, err := fetch(targetIP, nil, nil)
 	expect(err == nil && inTunNet(local), "HTTPS by IP through TUN", "local %s, %v", local, err)
 	addrs, err := net.DefaultResolver.LookupHost(lookupCtx(), "www.cloudflare.com")
