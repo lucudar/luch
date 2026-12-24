@@ -292,6 +292,10 @@ func tunStep(sing bool) {
 		return
 	}
 	bound := boundDialer(idx)
+	// Keep WFP drop events, read only if a DNS check fails (dnsFailureDetails).
+	if out, err := cmdOut("netsh", "wfp", "set", "options", "netevents=on"); err != nil {
+		logf("WFP events not collected: %v %s", err, out)
+	}
 	// Positive controls before TUN: the same probes work, so their failure later means
 	// something.
 	expect(dnsQuery(bound, "8.8.8.8:53", "example.com") == nil, "control: bound DNS before TUN", "UDP 8.8.8.8:53 via %s", phys)
@@ -424,6 +428,28 @@ func tunNow(srv *testServer, when string) {
 	expect(waitFor(3*time.Second, func() bool { return srv.sawAfter(mark, "1.1.1.1") }), "test server saw it, "+when, "")
 	err = dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, "172.19.0.2:53", "example.com")
 	expect(err == nil, "DNS through TUN at once, "+when, "%v", err)
+	if err != nil {
+		dnsFailureDetails(when)
+	}
+}
+
+// dnsFailureDetails records, after a failed "DNS through TUN at once", what is needed to
+// tell a lost answer from a slow or broken resolver: the same name again (an answer in
+// under a millisecond means the core had resolved the first query and its answer did not
+// reach us), a name never asked before (how long a fresh lookup takes now), and the WFP
+// drop events of the last minutes. Only details: the check above has already failed.
+var dnsFailures int
+
+func dnsFailureDetails(when string) {
+	dnsFailures++
+	for _, name := range []string{"example.com", fmt.Sprintf("luch-check-%d.example.org", time.Now().UnixNano()%1e6)} {
+		t := time.Now()
+		err := dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, "172.19.0.2:53", name)
+		logf("details (%s): DNS %s again: %v in %v", when, name, err, time.Since(t).Round(time.Microsecond))
+	}
+	file := filepath.Join(*outDir, fmt.Sprintf("wfp-netevents-%d.xml", dnsFailures))
+	out, err := cmdOut("netsh", "wfp", "show", "netevents", "file="+file)
+	logf("details (%s): WFP events in %s: %v %s", when, file, err, out)
 }
 
 func checkTunUp(srv *testServer, phys string, bound *net.Dialer, sing bool) {
