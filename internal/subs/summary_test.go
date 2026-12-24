@@ -82,3 +82,27 @@ func TestSummaryProtocolAliasesAndRejectionCategories(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryRejectionNamesParameterWithoutItsValue(t *testing.T) {
+	const value = "PRIVATE-credential-value"
+	for _, tc := range []struct{ reason, parameter string }{
+		{"Параметр fm: неизвестная маска " + value, "fm"},
+		{"Параметр pinSHA256: некорректный pin " + value, "pinSHA256"},
+		{"Параметр obfs: неизвестная обфускация " + value, "obfs"},
+		{"Параметр неизвестный: неизвестный формат " + value, "неизвестный"},
+	} {
+		got := Summary([]model.Server{{Protocol: "hysteria2", Unsupported: tc.reason}})
+		if !strings.Contains(got, "[параметр "+tc.parameter+"]") || strings.Contains(got, value) {
+			t.Fatalf("missing parameter name or leaked value: %s", got)
+		}
+	}
+	for _, key := range []string{
+		"provider.example", "https://provider.example/token",
+		"a/b", "a@b", "x\nsecret", strings.Repeat("x", 33),
+	} {
+		got := Summary([]model.Server{{Protocol: "hysteria2", Unsupported: "Параметр " + key + ": " + value}})
+		if strings.Contains(got, "[параметр") || strings.Contains(got, value) {
+			t.Fatalf("echoed unsafe key: %s", got)
+		}
+	}
+}

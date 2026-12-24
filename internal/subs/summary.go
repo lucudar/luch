@@ -2,11 +2,14 @@ package subs
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	"luch/internal/model"
 )
+
+var rejectionParameter = regexp.MustCompile(`^Параметр ([A-Za-z][A-Za-z0-9_-]{0,31}|неизвестный):`)
 
 // Summary describes one refresh without including provider-controlled labels,
 // addresses, links or configuration. Rejected rows are counted, not discarded.
@@ -28,7 +31,11 @@ func Summary(servers []model.Server) string {
 		if server.Unsupported == "" {
 			c.ready++
 		} else {
-			c.reasons[rejectionCategory(server.Unsupported)]++
+			reason := rejectionCategory(server.Unsupported)
+			if match := rejectionParameter.FindStringSubmatch(server.Unsupported); match != nil {
+				reason += " [параметр " + match[1] + "]"
+			}
+			c.reasons[reason]++
 		}
 	}
 	var parts []string

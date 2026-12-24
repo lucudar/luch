@@ -4,19 +4,13 @@
 `luch/internal/model`, `luch/internal/links`, and central `luch/internal/brand`; all other dependencies are Go's
 standard library.
 
-## Explicit client-format choice
+## Refresh diagnostics and format negotiation
 
-Default retrieval is one request using the existing Luch User-Agent. There is no
-automatic retry under another app's name, response merge, or guessed `/json`
-suffix. `UserAgentForClient("luch"|"happ")` is for an explicit human choice;
-`ClientForUserAgent` classifies persisted values without changing custom ones.
-Happ mode sends `Happ/1.63.1 (compatible; Luch/<version>)`, a source-documented
-Marzban JSON compatibility threshold, not a claim that Happ is installed.
-It also satisfies Remnawave's case-sensitive `^Happ/` matcher. Its Accept header
-allows JSON and text, never HTML. The same opt-in HWID is used for either choice.
-Callers must fetch with the candidate UA before saving it: a failed or empty
-response must preserve the prior list and stored UA. A successful response
-replaces the list; it is not merged with a response for another client.
+Retrieval remains one request using the existing Luch (or explicitly configured
+custom) User-Agent. There is no automatic retry under another app's name,
+response merge, guessed `/json` suffix, or client-format selector in 0.3.2.
+The diagnosed Hysteria import failures are parser failures, not evidence that
+panels universally hide Hysteria from unknown User-Agents.
 
 `Summary(servers)` returns per-protocol counts, including retained unsupported
 rows and fixed rejection categories. It never prints server names, addresses,
