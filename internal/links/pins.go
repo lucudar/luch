@@ -131,6 +131,11 @@ func xrayPinMetadata(s model.Server) model.Server {
 						// through the existing narrow whole-config fallback.
 						continue
 					}
+					if tag, _ := out["tag"].(string); tag == "" {
+						// providerOutbounds drops unused anonymous peers:
+						// they cannot be referenced or reach the core.
+						continue
+					}
 					// Check every actual detour before the selected peer's
 					// no-pin return. Unconstrained insecure must not be
 					// stripped or advertised as executable on pinned Xray.

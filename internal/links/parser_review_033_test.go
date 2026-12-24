@@ -35,6 +35,13 @@ func TestReview033FullConfigDetourTrust(t *testing.T) {
 					}
 					first := nativeTLS033Fixture(t, trust(selected), false)
 					second := nativeTLS033Fixture(t, trust(detour), false)
+					var retained map[string]any
+					if err := json.Unmarshal([]byte(second), &retained); err != nil {
+						t.Fatal(err)
+					}
+					retained["tag"] = "detour"
+					secondJSON, _ := json.Marshal(retained)
+					second = string(secondJSON)
 					if mixedCase {
 						first = strings.ReplaceAll(strings.ReplaceAll(first, "streamSettings", "StreamSettings"), "tlsSettings", "TLSSettings")
 						second = strings.ReplaceAll(strings.ReplaceAll(second, "streamSettings", "StreamSettings"), "tlsSettings", "TLSSettings")
