@@ -101,7 +101,7 @@ func singURI(raw string) model.Server {
 				v += "s"
 			}
 			if d, err := time.ParseDuration(v); err != nil || d <= 0 {
-				fail()
+				fail(query)
 			} else {
 				o[field] = v
 			}
@@ -113,7 +113,7 @@ func singURI(raw string) model.Server {
 				v = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(v, "Mbps"), "mbps"))
 				n, err := strconv.Atoi(v)
 				if err != nil || n < 0 || n > 1000000 {
-					fail()
+					fail(k)
 				} else if n > 0 {
 					o[field] = n
 				}

@@ -192,3 +192,22 @@ func TestHysteriaUnknownMetadataIsVisibleButNotFatal(t *testing.T) {
 		t.Fatal("unsafe parameter name reflected")
 	}
 }
+
+func TestHysteriaInvalidParameterNames(t *testing.T) {
+	for _, test := range []struct{ text, key string }{
+		{"hysteria://password@example.test:443?upmbps=bad-value", "upmbps"},
+		{"hysteria://password@example.test:443?mport=443,444&hopInterval=bad-value", "hopInterval"},
+		{"hy2://password@example.test:443?obfs=unknown-mask&obfs-password=secret-value", "obfs"},
+		{"hy2://password@example.test:443?pinSHA256=bad-value", "pinSHA256"},
+		{"hy2://password@example.test:443?fm=bad-value", "fm"},
+		{"hy2://password@example.test:443?ca=secret-value", "ca"},
+		{"hysteria://password@example.test:443?verification-mode=secret-value", "verification-mode"},
+		{"hy2://password@example.test:443?minPacketSize=512", "minPacketSize"},
+	} {
+		s := one(t, test.text)
+		if !strings.HasPrefix(s.Unsupported, "Параметр "+test.key+":") ||
+			strings.Contains(s.Unsupported, "bad-value") || strings.Contains(s.Unsupported, "secret-value") {
+			t.Fatalf("safe rejected parameter name missing for %s: %s", test.key, s.Unsupported)
+		}
+	}
+}
