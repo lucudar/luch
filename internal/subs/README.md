@@ -1,8 +1,45 @@
 # Subscription retrieval
 
-`Fetch(ctx, subscription, hwid)` is the only exported interface. Requires
+`Fetch(ctx, subscription, hwid)` retrieves the subscription. Requires
 `luch/internal/model`, `luch/internal/links`, and central `luch/internal/brand`; all other dependencies are Go's
 standard library.
+
+## Explicit client-format choice
+
+Default retrieval is one request using the existing Luch User-Agent. There is no
+automatic retry under another app's name, response merge, or guessed `/json`
+suffix. `UserAgentForClient("luch"|"happ")` is for an explicit human choice;
+`ClientForUserAgent` classifies persisted values without changing custom ones.
+Happ mode sends `Happ/1.63.1 (compatible; Luch/<version>)`, a source-documented
+Marzban JSON compatibility threshold, not a claim that Happ is installed.
+It also satisfies Remnawave's case-sensitive `^Happ/` matcher. Its Accept header
+allows JSON and text, never HTML. The same opt-in HWID is used for either choice.
+Callers must fetch with the candidate UA before saving it: a failed or empty
+response must preserve the prior list and stored UA. A successful response
+replaces the list; it is not merged with a response for another client.
+
+`Summary(servers)` returns per-protocol counts, including retained unsupported
+rows and fixed rejection categories. It never prints server names, addresses,
+links, outbound JSON or raw rejection text, even if a stored row is corrupted.
+Call it for every refresh, including a zero-server failure; log the separate
+safe Fetch error for a failed envelope. Server rows retain their detailed reason.
+
+Public-source evidence checked 2026-12-24:
+
+* [Remnawave client matchers](https://github.com/remnawave/backend/blob/6853666801d6d1925b6aec55824106100485777a/src/modules/subscription-template/constants/extended-clients.ts)
+  and [response selection](https://github.com/remnawave/backend/blob/6853666801d6d1925b6aec55824106100485777a/src/modules/subscription/subscription.service.ts#L249-L265):
+  optional JSON fallback for Happ/INCY; hosts can be excluded per format. HY2
+  raw-link generation itself is not restricted to known clients.
+* [Marzban subscription handler](https://github.com/Gozargah/Marzban/blob/7f396db3e703d71a28060bc9ce4a532ec64cb1f4/app/routers/subscription.py#L49-L143):
+  JSON threshold Happ 1.63.1; upstream's protocol enum has no Hysteria.
+* [3x-ui subscription handler](https://github.com/MHSanaei/3x-ui/blob/10b8dc2800e1d4260ff88a77a94007b17246a24c/internal/sub/controller.go#L580-L615):
+  configurable format detection, no built-in Happ-only Hysteria filter.
+* [Marzneshin response selection](https://github.com/marzneshin/marzneshin/blob/d3b25e23c4977c63eacc6aca591e0cdf0c2bcd68/app/routes/subscription.py#L50-L125):
+  configurable ordered UA rules. Its pinned v2share emits HY2 as links/Sing-box,
+  but not Xray JSON, so forcing JSON can also remove Hysteria.
+
+These are source findings, not proof of any particular provider's admin rules or
+the contents of a person's subscription.
 
 ## Safety and limits
 

@@ -270,6 +270,11 @@ func download(ctx context.Context, client *http.Client, target, ua, hwid string)
 		return nil, nil, errors.New("Не удалось создать запрос")
 	}
 	req.Header.Set("User-Agent", ua)
+	if ClientForUserAgent(ua) == "happ" {
+		// Explicit compatibility mode still accepts links/base64 and JSON.
+		// Never advertise HTML: several panels choose their web page first.
+		req.Header.Set("Accept", "application/json, text/plain;q=0.9, */*;q=0.1")
+	}
 	if hwid != "" {
 		req.Header.Set("X-Hwid", hwid)
 	}
