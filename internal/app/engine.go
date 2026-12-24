@@ -161,10 +161,27 @@ type pendingConnect struct {
 // Already connected (or connecting) to this server: nothing restarts.
 func (a *App) Connect(serverID string) error { return a.connect(serverID, false) }
 
-// connect: force restarts even a connection to the same server (settings changed).
-func (a *App) connect(serverID string, force bool) error {
+// connect is a click: force restarts even a connection to the same server.
+func (a *App) connect(serverID string, force bool) error { return a.connectAs(serverID, force, true) }
+
+// reconnect is Luch's own restart (settings or core changed): not a click. It runs only
+// while the person wants the VPN on, and never undoes «Отключить».
+func (a *App) reconnect(serverID string) error { return a.connectAs(serverID, true, false) }
+
+func (a *App) connectAs(serverID string, force, click bool) error {
 	a.pendMu.Lock()
-	a.clicks++ // the last click wins (Connect or Disconnect)
+	if a.closing {
+		a.pendMu.Unlock()
+		return nil // the program is exiting: no new connections
+	}
+	if click {
+		a.clicks++ // the last click wins (Connect or Disconnect)
+		a.wantOn = true
+	} else if !a.wantOn {
+		a.pendMu.Unlock()
+		a.logf("app", "переподключение не нужно: VPN выключен")
+		return nil
+	}
 	if p := a.pend; p != nil {
 		if p.serverID == serverID && !force && !p.cancelled {
 			a.pendMu.Unlock()
@@ -229,9 +246,12 @@ func (a *App) isCancelled(p *pendingConnect) bool {
 func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel context.CancelFunc, serverID string) error {
 	a.connectMu.Lock()
 	defer a.connectMu.Unlock()
-	if ctx.Err() != nil {
+	a.pendMu.Lock()
+	closing := a.closing
+	a.pendMu.Unlock()
+	if ctx.Err() != nil || closing {
 		cancel()
-		return ctx.Err() // replaced or switched off while waiting: nothing was started
+		return context.Canceled // replaced, switched off or exiting while waiting: nothing was started
 	}
 	a.disconnectLocked(false)
 
@@ -384,6 +404,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 func (a *App) Disconnect() error {
 	a.pendMu.Lock()
 	a.clicks++
+	a.wantOn = false
 	mine := a.clicks
 	if p := a.pend; p != nil {
 		p.cancelled = true
@@ -399,7 +420,7 @@ func (a *App) Disconnect() error {
 	a.connectMu.Lock()
 	defer a.connectMu.Unlock()
 	a.pendMu.Lock()
-	newer := a.clicks != mine
+	newer := a.clicks != mine && !a.closing
 	a.pendMu.Unlock()
 	if newer {
 		// «Подключиться» was pressed after this «Отключить»: that Connect replaces the old
@@ -409,6 +430,29 @@ func (a *App) Disconnect() error {
 	}
 	a.disconnectLocked(true)
 	return nil
+}
+
+// stopAll, on exit: always tears the connection down (system proxy, core, kill switch) and
+// lets no new connection start after it, whatever clicks or restarts are queued.
+func (a *App) stopAll() {
+	a.pendMu.Lock()
+	a.closing = true
+	a.wantOn = false
+	a.clicks++
+	if p := a.pend; p != nil {
+		p.cancelled = true
+		p.cancel()
+		a.pend = nil
+	}
+	a.mu.Lock()
+	if c := a.conn; c != nil {
+		c.cancel()
+	}
+	a.mu.Unlock()
+	a.pendMu.Unlock()
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+	a.disconnectLocked(true)
 }
 
 func (a *App) disconnectLocked(announce bool) {

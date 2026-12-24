@@ -135,14 +135,15 @@ func itoa(n int) string {
 }
 
 // remapIDs pairs old and new servers of one subscription whose ID changed: first by
-// protocol, address, port and name, then by name alone; only one-to-one matches count.
+// protocol, address, port and name, then by name alone; only one-to-one matches count, or
+// equal counts of identical rows, paired in order.
 func remapIDs(old, cur []model.Server) map[string]string {
 	out := map[string]string{}
 	newIDs := map[string]bool{}
 	for _, s := range cur {
 		newIDs[s.ID] = true
 	}
-	pair := func(key func(model.Server) string) {
+	pair := func(key func(model.Server) string, ordered bool) {
 		oc, nc := map[string][]string{}, map[string][]string{}
 		for _, s := range old {
 			if _, done := out[s.ID]; !done && !newIDs[s.ID] {
@@ -163,12 +164,23 @@ func remapIDs(old, cur []model.Server) map[string]string {
 			}
 		}
 		for k, o := range oc {
-			if n := nc[k]; len(o) == 1 && len(n) == 1 {
-				out[o[0]] = n[0]
+			// One-to-one, or (full key only) several identical rows on both sides, a
+			// subscription listing one endpoint twice under one name: paired in order. By name
+			// alone the endpoints may differ, so duplicates stay unpaired there.
+			if n := nc[k]; len(o) == len(n) && (len(o) == 1 || ordered) {
+				for i := range o {
+					out[o[i]] = n[i]
+				}
 			}
 		}
 	}
-	pair(func(s model.Server) string { f, _ := serverKeys(s); return f })
-	pair(func(s model.Server) string { _, n := serverKeys(s); return n })
+	pair(func(s model.Server) string {
+		if s.Address == "" {
+			return "" // no endpoint: only the name pass, one-to-one
+		}
+		f, _ := serverKeys(s)
+		return f
+	}, true)
+	pair(func(s model.Server) string { _, n := serverKeys(s); return n }, false)
 	return out
 }

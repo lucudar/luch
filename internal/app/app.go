@@ -9,6 +9,8 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,6 +133,8 @@ type App struct {
 	pendMu    sync.Mutex
 	pend      *pendingConnect // the Connect in progress, if any
 	clicks    uint64          // Connect/Disconnect calls so far (pendMu): the last one wins
+	wantOn    bool            // the last click was Connect (pendMu): restarts only then
+	closing   bool            // Shutdown began (pendMu): no new connections
 	warmMu    sync.Mutex      // one background address search at a time
 	warmWG    sync.WaitGroup  // background address searches running (tests wait on it)
 	uiReady   sync.Once
@@ -328,7 +332,7 @@ func Startup(a *App) error {
 
 // Shutdown disconnects (system proxy and network restored) and saves state.
 func Shutdown(a *App) {
-	_ = a.Disconnect()
+	a.stopAll()
 	if a.bgCancel != nil {
 		a.bgCancel()
 	}
@@ -583,6 +587,21 @@ func (a *App) ImportText(text string) ([]model.Server, error) {
 		return nil, err
 	}
 	withCountry(servers)
+	// A link an older parser saved as unsupported got the hash of the link line as its ID
+	// (links.rejected); parsed now, it gets a new ID. Each pasted line is parsed alone to
+	// know which new server replaces which old record.
+	fromLine := map[string]string{}
+	if !strings.HasPrefix(t, "{") && !strings.HasPrefix(t, "[") {
+		for _, line := range strings.Split(t, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.Contains(line, "://") {
+				continue
+			}
+			if ss, _ := a.opt.Deps.Parse(line); len(ss) == 1 && ss[0].Unsupported == "" && ss[0].ID != "" {
+				fromLine[ss[0].ID] = lineDigest(line)
+			}
+		}
+	}
 	a.mu.Lock()
 	manual := -1
 	for i, s := range a.st.Subscriptions {
@@ -603,7 +622,22 @@ func (a *App) ImportText(text string) ([]model.Server, error) {
 		if servers[i].ID == "" {
 			servers[i].ID = "m-" + prober.RandomToken(6)
 		}
+		if !have[servers[i].ID] && servers[i].Unsupported == "" {
+			if j := a.oldUnsupportedLocked(servers[i], fromLine[servers[i].ID]); j >= 0 {
+				old := a.st.Servers[j].ID
+				a.st.Servers[j] = servers[i]
+				for k, id := range a.st.Subscriptions[manual].ServerIDs {
+					if id == old {
+						a.st.Subscriptions[manual].ServerIDs[k] = servers[i].ID
+					}
+				}
+				a.remapRefsLocked(map[string]string{old: servers[i].ID})
+				have[servers[i].ID] = true
+				continue
+			}
+		}
 		if !have[servers[i].ID] {
+			have[servers[i].ID] = true
 			a.st.Servers = append(a.st.Servers, servers[i])
 			a.st.Subscriptions[manual].ServerIDs = append(a.st.Subscriptions[manual].ServerIDs, servers[i].ID)
 			continue
@@ -620,6 +654,39 @@ func (a *App) ImportText(text string) ([]model.Server, error) {
 	a.emitSubs()
 	a.warmAll("после добавления ссылки")
 	return forUI(servers), err
+}
+
+// oldUnsupportedLocked: the manual record an older version saved as unsupported for this
+// newly parsed server: the one whose ID is the hash of its link line, else the only one with
+// the same protocol, address, name and port. -1: none.
+func (a *App) oldUnsupportedLocked(s model.Server, lineID string) int {
+	full, _ := serverKeys(s)
+	byKey := -1
+	n := 0
+	for j, o := range a.st.Servers {
+		if o.SubID != ManualSubID || o.Unsupported == "" {
+			continue
+		}
+		if lineID != "" && o.ID == lineID {
+			return j
+		}
+		if o.Address != "" {
+			if f, _ := serverKeys(o); f == full {
+				byKey = j
+				n++
+			}
+		}
+	}
+	if n == 1 {
+		return byKey
+	}
+	return -1
+}
+
+// lineDigest is links.digest of a link line: the ID links.rejected gives an unsupported link.
+func lineDigest(line string) string {
+	h := sha256.Sum256([]byte(line))
+	return hex.EncodeToString(h[:16])
 }
 
 func (a *App) subscriptionUpdater() {
@@ -708,7 +775,9 @@ func (a *App) SaveSettings(s model.Settings) error {
 		force := connectionShapeChanged(same, s)
 		go func() {
 			a.logf("app", "настройки изменились, переподключаюсь")
-			if err := a.connect(s.ServerID, force); err != nil {
+			// Another server chosen is the person's choice (a click); other settings make
+			// Luch's own restart, which never undoes a «Отключить» pressed meanwhile.
+			if err := a.connectAs(s.ServerID, force, !force); err != nil {
 				a.logf("app", "переподключение: %v", err)
 			}
 		}()
@@ -923,7 +992,8 @@ func (a *App) UpdateCore() (string, error) {
 	srv := a.st.Settings.ServerID
 	a.mu.Unlock()
 	if connected {
-		go a.Connect(srv)
+		// Restart on the new core (a plain Connect to the server already on restarts nothing).
+		go func() { _ = a.reconnect(srv) }()
 	}
 	return v, nil
 }

@@ -62,6 +62,15 @@ const staleLookup = 1500 * time.Millisecond
 
 var fakeDNS4 = netip.MustParsePrefix("198.18.0.0/15")
 
+func knownNet(id string) bool { return id != "" && id != "unknown" }
+
+// current: the network the cache belongs to.
+func (r *resolver) current() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.netID
+}
+
 func (r *resolver) setLookup(fn func(ctx context.Context, host string) ([]netip.Addr, error)) {
 	r.mu.Lock()
 	r.lookupFn = fn
@@ -76,10 +85,14 @@ func (r *resolver) get(host string) (v resolved, fresh, ok bool) {
 	return v, ok && !v.stale && time.Since(v.at) <= resolveTTL, ok
 }
 
-// network drops every address when the network changed (true: it did).
+// network drops every address when the network changed (true: it did). An unknown network
+// (no adapter for a moment) changes nothing.
 func (r *resolver) network(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !knownNet(id) {
+		return false
+	}
 	if r.netID != id {
 		r.cache = nil
 		r.netID = id
@@ -111,6 +124,13 @@ func (r *resolver) lookup(ctx context.Context, host string) (string, error) {
 // lookupInfo also says whether the address came from the cache (v.stale: the new lookup
 // failed and the previous address is used; v.took is then that failed lookup's time).
 func (r *resolver) lookupInfo(ctx context.Context, host string) (resolved, bool, error) {
+	return r.lookupOn(ctx, host, r.current())
+}
+
+// lookupOn: a lookup made for network netID writes to the cache only if the cache still
+// belongs to that network when the answer comes (a search from the previous network, or
+// from an unknown one, never touches it).
+func (r *resolver) lookupOn(ctx context.Context, host, netID string) (resolved, bool, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return resolved{ip: ip.Unmap().String()}, false, nil
 	}
@@ -155,7 +175,7 @@ func (r *resolver) lookupInfo(ctx context.Context, host string) (resolved, bool,
 		if have {
 			old.stale, old.retried = true, time.Now()
 			r.mu.Lock()
-			if cur, ok := r.cache[host]; ok && cur.at.Equal(old.at) {
+			if cur, ok := r.cache[host]; ok && cur.at.Equal(old.at) && r.netID == netID {
 				cur.stale, cur.retried = true, old.retried
 				r.cache[host] = cur
 			}
@@ -170,16 +190,18 @@ func (r *resolver) lookupInfo(ctx context.Context, host string) (resolved, bool,
 	}
 	v := resolved{ip: pick.String(), at: time.Now(), took: took}
 	r.mu.Lock()
-	if r.cache == nil {
-		r.cache = map[string]resolved{}
+	if r.netID == netID && knownNet(netID) {
+		if r.cache == nil {
+			r.cache = map[string]resolved{}
+		}
+		r.cache[host] = v
 	}
-	r.cache[host] = v
 	r.mu.Unlock()
 	return v, false, nil
 }
 
-// warm resolves the given hosts at once, in parallel, for at most limit.
-func (r *resolver) warm(ctx context.Context, hosts []string, limit time.Duration) {
+// warm resolves the given hosts at once, in parallel, for at most limit, for network netID.
+func (r *resolver) warm(ctx context.Context, hosts []string, limit time.Duration, netID string) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	sem := make(chan struct{}, 16)
@@ -194,7 +216,7 @@ func (r *resolver) warm(ctx context.Context, hosts []string, limit time.Duration
 				return
 			}
 			defer func() { <-sem }()
-			_, _, _ = r.lookupInfo(ctx, h)
+			_, _, _ = r.lookupOn(ctx, h, netID)
 		}(h)
 	}
 	wg.Wait()
@@ -223,7 +245,8 @@ func (a *App) dialHosts(s model.Server) []string { return serverHosts(s) }
 // update or a pasted link, and here on another network), so a long subscription costs the
 // connection nothing even when every lookup waits on a dead first DNS server.
 func (a *App) warmServers(ctx context.Context, serverID string) {
-	changed := a.resolve.network(a.opt.NetworkID())
+	netID := a.opt.NetworkID()
+	changed := a.resolve.network(netID)
 	var need []model.Server
 	if serverID != "" {
 		if s, err := a.serverByID(serverID); err == nil {
@@ -238,7 +261,7 @@ func (a *App) warmServers(ctx context.Context, serverID string) {
 	}
 	hosts := hostsOf(need, 16)
 	t0 := time.Now()
-	a.resolve.warm(ctx, hosts, 3*time.Second)
+	a.resolve.warm(ctx, hosts, 3*time.Second, a.resolve.current())
 	if len(hosts) > 0 {
 		a.logf("app", "адрес сервера для подключения найден заранее: имён %d, %d мс", len(hosts), time.Since(t0).Milliseconds())
 	}
@@ -270,9 +293,10 @@ func hostsOf(servers []model.Server, max int) []string {
 func (a *App) warmAll(why string) {
 	netID := a.opt.NetworkID()
 	ctx := a.bg
-	if ctx == nil {
+	if ctx == nil || !knownNet(netID) {
 		return
 	}
+	a.resolve.network(netID)
 	a.warmWG.Add(1)
 	a.wg.Add(1)
 	go func() {
@@ -283,13 +307,15 @@ func (a *App) warmAll(why string) {
 		if ctx.Err() != nil {
 			return
 		}
-		a.resolve.network(netID)
+		if a.resolve.current() != netID {
+			return // queued on the previous network: its answers belong nowhere now
+		}
 		hosts := hostsOf(a.servers(""), 200)
 		if len(hosts) == 0 {
 			return
 		}
 		t0 := time.Now()
-		a.resolve.warm(ctx, hosts, time.Minute)
+		a.resolve.warm(ctx, hosts, time.Minute, netID)
 		found := 0
 		for _, h := range hosts {
 			if _, fresh, _ := a.resolve.get(h); fresh {
