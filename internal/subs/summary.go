@@ -9,7 +9,7 @@ import (
 	"luch/internal/model"
 )
 
-var rejectionParameter = regexp.MustCompile(`^Параметр ([A-Za-z][A-Za-z0-9_-]{0,31}|неизвестный):`)
+var rejectionParameter = regexp.MustCompile(`^Параметр ([A-Za-z][A-Za-z0-9_-]{0,31}|неизвестный): `)
 
 // Summary describes one refresh without including provider-controlled labels,
 // addresses, links or configuration. Rejected rows are counted, not discarded.
