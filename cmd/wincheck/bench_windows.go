@@ -42,10 +42,13 @@ var (
 	benchSecs     = flag.Duration("bench-transfer", 8*time.Second, "bench: length of one transfer")
 )
 
-// fakeIP is where test programs connect in TUN and proxy modes: a TEST-NET address the test
-// server redirects to the local download server, so the path is client -> core -> server
-// -> download server, and the destination is not local (local addresses never enter a TUN).
-const fakeIP = "198.51.100.10"
+// fakeIP is where test programs connect in TUN and proxy modes: an address the test server
+// redirects to the local download server, so the path is client -> core -> server ->
+// download server, and the destination is not local (local addresses never enter a TUN).
+// Not a TEST-NET address: geoip:private holds those, so the client's routing sent them
+// direct and run 51656222110 measured nothing through a server. The redirect on the test
+// server keeps every packet on the runner.
+const fakeIP = "1.2.3.4"
 
 type benchRow struct {
 	Label  string  `json:"label"`
@@ -135,11 +138,11 @@ func x25519() (priv, pub string, err error) {
 			continue
 		}
 		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
-		switch k {
-		case "privatekey", "private key":
+		switch {
+		case k == "privatekey" || k == "private key":
 			priv = v
-		case "password", "public key", "publickey":
-			pub = v
+		case strings.Contains(k, "publickey") || strings.Contains(k, "public key") || k == "password":
+			pub = v // 26.x prints "Password (PublicKey): ..."
 		}
 	}
 	if priv == "" || pub == "" {
@@ -182,10 +185,19 @@ func startBenchServer(kind, phys string, ip netip.Addr, back *bulkServer) (*benc
 			"settings": map[string]any{"clients": []any{client}, "decryption": "none"}, "streamSettings": stream}},
 		"outbounds": []any{
 			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4"}, "streamSettings": bound},
-			map[string]any{"tag": "bulk", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", ip, back.port)}},
-			map[string]any{"tag": "bulks", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", ip, back.tlsPort)}},
+			// Xray 26 freedom blocks private targets for VLESS inbounds by default ("target
+			// blocked by a firewall rule"), and the download server is on the runner's private
+			// address: allow exactly that address, or run 51667418691 measured nothing.
+			map[string]any{"tag": "bulk", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", ip, back.port),
+				"firewall": []any{map[string]any{"action": "allow", "ip": []string{ip.String()}}}}},
+			map[string]any{"tag": "bulks", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", ip, back.tlsPort),
+				"firewall": []any{map[string]any{"action": "allow", "ip": []string{ip.String()}}}}},
+			// DNS that reaches the server (the sing-box front asks 1.1.1.1 through the tunnel) is
+			// answered by the server's own resolver, like a VPN server's DNS would be.
+			map[string]any{"tag": "dns-out", "protocol": "dns", "settings": map[string]any{}},
 		},
 		"routing": map[string]any{"rules": []any{
+			map[string]any{"type": "field", "port": "53", "outboundTag": "dns-out"},
 			map[string]any{"type": "field", "ip": []string{fakeIP}, "port": "80", "outboundTag": "bulk"},
 			map[string]any{"type": "field", "ip": []string{fakeIP}, "port": "443", "outboundTag": "bulks"},
 		}},
@@ -476,7 +488,7 @@ func measureDNS(b benchCtx) {
 	var lat []float64
 	lost := 0
 	for i := 0; i < 30; i++ {
-		d, l := dnsOnce(net.JoinHostPort(tunDNS(), "53"), freshName(), 2*time.Second)
+		d, l := dnsOnce("172.19.0.2:53", freshName(), 2*time.Second)
 		if l {
 			lost++
 		} else {
@@ -539,7 +551,7 @@ func connectCycles(b benchCtx, h *harness, srv model.Server, n int) bool {
 		}
 		mu.Unlock()
 		if h.mode == "tun" {
-			fd, lost := dnsOnce(net.JoinHostPort(tunDNS(), "53"), freshName(), 2*time.Second)
+			fd, lost := dnsOnce("172.19.0.2:53", freshName(), 2*time.Second)
 			if lost {
 				firstLost++
 			} else {
@@ -722,7 +734,7 @@ func startSingFront(stack string, socks int) (func(), error) {
 	_ = os.MkdirAll(dir, 0o755)
 	cfg := map[string]any{
 		"log": map[string]any{"level": "warn", "output": filepath.Join(dir, "sb.log")},
-		"dns": map[string]any{"servers": []any{map[string]any{"type": "udp", "tag": "remote", "server": "1.1.1.1", "detour": "xray"}}, "final": "remote"},
+		"dns": map[string]any{"servers": []any{map[string]any{"type": "tcp", "tag": "remote", "server": "1.1.1.1", "detour": "xray"}}, "final": "remote"},
 		"inbounds": []any{map[string]any{"type": "tun", "tag": "tun-in", "interface_name": tunName, "address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
 			"mtu": 9000, "auto_route": true, "strict_route": true, "stack": stack}},
 		"outbounds": []any{
