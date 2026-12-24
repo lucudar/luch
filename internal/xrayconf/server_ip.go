@@ -178,16 +178,22 @@ func walkDialEndpoints(all []any, selected map[string]any, visit func(map[string
 	}
 	seen := map[string]bool{}
 	var outbound func(map[string]any)
-	var stream func(map[string]any)
-	stream = func(s map[string]any) {
-		if tag := stringAt(mapAt(s, "sockopt"), "dialerProxy"); tag != "" {
+	var stream func(map[string]any, map[string]any)
+	stream = func(s, sock map[string]any) {
+		if tag := stringAt(sock, "dialerProxy"); tag != "" {
 			outbound(tags[tag])
 		}
 		if download := downloadStream(s); download != nil {
 			// An omitted download address does NOT inherit the upload endpoint
 			// in v26.12.22. Do not invent an address or security configuration.
 			visit(download, download)
-			stream(download)
+			downloadSock := mapAt(download, "sockopt")
+			if penetrate, _ := sock["penetrate"].(bool); penetrate {
+				// cb0b20e splithttp/dialer.go replaces download socket
+				// settings wholesale, including dialerProxy and penetrate.
+				downloadSock = sock
+			}
+			stream(download, downloadSock)
 		}
 	}
 	outbound = func(out map[string]any) {
@@ -203,9 +209,32 @@ func walkDialEndpoints(all []any, selected map[string]any, visit func(map[string
 		if tag := stringAt(mapAt(out, "proxySettings"), "tag"); tag != "" {
 			outbound(tags[tag])
 		}
-		stream(s)
+		stream(s, mapAt(s, "sockopt"))
 	}
 	outbound(selected)
+}
+
+// Build emits maps with JSON keys sorted lexically. Xray decodes serverName
+// into tagged struct fields case-insensitively, with the last matching key
+// winning, including an empty string (null leaves a string field unchanged).
+// Use that same effective key, so preserving an implicit default never shadows
+// explicit trust with a second spelling. An invalid value must remain invalid.
+func serverNameField(settings map[string]any) (key, name string) {
+	key = "serverName"
+	found := false
+	for k, value := range settings {
+		if !strings.EqualFold(k, "serverName") || value == nil {
+			continue
+		}
+		v, ok := value.(string)
+		if !ok {
+			return "", ""
+		}
+		if !found || k > key {
+			key, name, found = k, v, true
+		}
+	}
+	return key, name
 }
 
 func preserveDialIdentity(stream map[string]any, original string, port any) {
@@ -218,18 +247,24 @@ func preserveDialIdentity(stream map[string]any, original string, port any) {
 	originalTLSName := ""
 	if security == "tls" {
 		tls := object(stream, "tlsSettings")
-		tlsName = stringAt(tls, "serverName")
+		key, name := serverNameField(tls)
+		tlsName = name
 		originalTLSName = tlsName
 		if tlsName == "" {
-			tls["serverName"] = original
+			if key != "" {
+				tls[key] = original
+			}
 			tlsName = original
 		}
 	}
 	if security == "reality" {
 		reality := object(stream, "realitySettings")
-		realityName = stringAt(reality, "serverName")
+		key, name := serverNameField(reality)
+		realityName = name
 		if realityName == "" {
-			reality["serverName"] = original
+			if key != "" {
+				reality[key] = original
+			}
 			realityName = original
 		}
 	}
