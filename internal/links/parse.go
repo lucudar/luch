@@ -75,6 +75,10 @@ func Parse(text string) ([]model.Server, error) {
 			items[i].Security = "tls-insecure"
 			items[i].Notes = append(items[i].Notes, "Проверка сертификата отключена в ссылке: сервер могут подменить")
 		}
+		const hy1Trial = "Hysteria 1 работает в пробном режиме: большие передачи могут зависнуть"
+		if items[i].Core == "singbox" && items[i].Protocol == "hysteria" && !slices.Contains(items[i].Notes, hy1Trial) {
+			items[i].Notes = append(items[i].Notes, hy1Trial)
+		}
 		items[i] = applyProtocolGate(items[i])
 		if items[i].Name == "" {
 			items[i].Name = "Сервер " + items[i].Protocol

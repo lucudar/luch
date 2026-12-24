@@ -1,8 +1,8 @@
 import type {
-  AppRule, LogLine, ProcessInfo, Probe, RoutingProfile, Server, Settings, Status, Subscription,
+  AppRule, CoreInfo, ImportRequest, LogLine, ProcessInfo, Probe, RoutingProfile, Server, Settings, SiteCheck, Status, Subscription, UsageDay,
 } from '../types';
 
-export type EventName = 'status' | 'probe' | 'subscriptions' | 'log';
+export type EventName = 'status' | 'probe' | 'subscriptions' | 'log' | 'import-request';
 
 /** Same method names and arguments as the Go service `App` (CONTRACT.md). */
 export interface Api {
@@ -27,6 +27,18 @@ export interface Api {
   ExportDiagnostics(): Promise<string>;
   /** Optional (not in the contract yet): last probe per server, so the list is filled on start. */
   GetProbes?(): Promise<Probe[]>;
+  // 0.3.0
+  IsAdmin(): Promise<boolean>;
+  /** Restarts elevated through UAC and continues connecting there. Rejects when UAC is refused. */
+  RestartAsAdmin(serverID: string): Promise<void>;
+  ProbeServer(id: string): Promise<Probe | void>;
+  CheckSites(): Promise<SiteCheck[]>;
+  GetUsage(days: number): Promise<UsageDay[]>;
+  /** QR code picture as a data: URL; adds what the code holds, like ImportText. */
+  ImportImage(dataURL: string): Promise<unknown>;
+  ConfirmImport(id: string, accept: boolean): Promise<void>;
+  /** Optional until the engine has it: both cores with version, licence and source link. */
+  CoreVersions?(): Promise<CoreInfo[]>;
 
   on(event: EventName, cb: (data: any) => void): () => void;
   readClipboard(): Promise<string>;
@@ -34,4 +46,4 @@ export interface Api {
   openURL(url: string): void;
 }
 
-export type { AppRule };
+export type { AppRule, ImportRequest };

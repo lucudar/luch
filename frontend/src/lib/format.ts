@@ -92,11 +92,12 @@ export function stepIndex(step: string): number {
 }
 
 
-export function protoLine(p: { protocol: string; transport: string; security: string }): string {
-  const name: Record<string, string> = { vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan', shadowsocks: 'Shadowsocks', hysteria2: 'Hysteria2', tuic: 'TUIC', wireguard: 'WireGuard' };
+export function protoLine(p: { protocol: string; transport: string; security: string; core?: string }): string {
+  const name: Record<string, string> = { vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan', shadowsocks: 'Shadowsocks', hysteria2: 'Hysteria 2', hy2: 'Hysteria 2', hysteria: 'Hysteria', tuic: 'TUIC', anytls: 'AnyTLS', wireguard: 'WireGuard', ssh: 'SSH', socks: 'SOCKS', http: 'HTTP' };
   const tr: Record<string, string> = { tcp: 'TCP', xhttp: 'XHTTP', ws: 'WS', grpc: 'gRPC', udp: '', httpupgrade: 'HTTPUpgrade', kcp: 'mKCP', quic: 'QUIC' };
   const sec: Record<string, string> = { reality: 'Reality', tls: 'TLS', none: '', '': '' };
-  return [name[p.protocol] ?? p.protocol, tr[p.transport] ?? p.transport, sec[p.security] ?? p.security].filter(Boolean).join(' · ');
+  return [name[p.protocol] ?? p.protocol, tr[p.transport] ?? p.transport, sec[p.security] ?? p.security, p.core === 'singbox' ? 'sing-box' : '']
+    .filter(Boolean).join(' · ');
 }
 
 /** Engine text shown as is, only the long dash is replaced: the UI does not use it. */

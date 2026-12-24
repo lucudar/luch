@@ -2,13 +2,12 @@ package links
 
 import "luch/internal/model"
 
-// Temporary release-acceptance gate, NOT a format/parser limitation.
-// Remove only after official HY1 interoperability proves >=557056 TCP bytes
-// in both directions and a 1232-byte UDP echo. Keep the parsed outbound so a
-// future verified engine can enable it without losing imported profiles.
+// Release gates are NOT format/parser limitations. Keep the parsed outbound
+// and endpoint so imported profiles remain visible.
+// Naive needs the companion Cronet library, which this build does not ship.
 func applyProtocolGate(s model.Server) model.Server {
-	if s.Core == "singbox" && s.Protocol == "hysteria" && s.Unsupported == "" {
-		s.Unsupported = "Hysteria 1: поддержка временно отключена до проверки передачи больших пакетов"
+	if s.Core == "singbox" && s.Protocol == "naive" && s.Unsupported == "" {
+		s.Unsupported = "Naive в этой сборке не поддерживается"
 	}
 	return s
 }

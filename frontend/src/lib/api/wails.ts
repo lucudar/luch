@@ -13,6 +13,7 @@ const methods = [
   'ImportText', 'Connect', 'Disconnect', 'GetStatus', 'ProbeAll', 'GetSettings', 'SaveSettings',
   'ListProfiles', 'ImportProfile', 'ListProcesses', 'CoreVersion', 'UpdateCore', 'GetLogs',
   'ExportDiagnostics', 'GetProbes',
+  'IsAdmin', 'RestartAsAdmin', 'ProbeServer', 'CheckSites', 'GetUsage', 'ImportImage', 'ConfirmImport', 'CoreVersions',
 ] as const;
 
 export function createWailsApi(): Api {

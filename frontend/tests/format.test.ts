@@ -33,7 +33,8 @@ test('steps and labels', () => {
   assert.equal(stepIndex('core'), 2);
   assert.equal(stepIndex('что-то своё'), -1);
   assert.equal(protoLine({ protocol: 'vless', transport: 'xhttp', security: 'reality' }), 'VLESS · XHTTP · Reality');
-  assert.equal(protoLine({ protocol: 'hysteria2', transport: 'udp', security: 'tls' }), 'Hysteria2 · TLS');
+  assert.equal(protoLine({ protocol: 'hysteria2', transport: 'udp', security: 'tls' }), 'Hysteria 2 · TLS');
+  assert.equal(protoLine({ protocol: 'hysteria', transport: 'udp', security: 'tls', core: 'singbox' }), 'Hysteria · TLS · sing-box');
 });
 import { plain } from '../src/lib/format.ts';
 test('plain drops the long dash', () => {

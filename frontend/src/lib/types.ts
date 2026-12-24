@@ -30,6 +30,11 @@ export interface Server {
   outbound?: unknown;
   fullConfig?: unknown;
   unsupported: string;
+  /** Engine that runs the server: "xray" (also when empty) or "singbox". */
+  core?: string;
+  singbox?: unknown;
+  /** Short notes in Russian, not errors (e.g. certificate check disabled in the link). */
+  notes?: string[] | null;
 }
 
 export type ProbeState = 'ok' | 'slow' | 'frozen' | 'blocked' | 'down' | 'unknown';
@@ -73,7 +78,27 @@ export interface Settings {
   fingerprint: string;
   fragment: 'off' | 'auto' | 'on';
   theme: string; // system|light|dark
+  // 0.3.0 (optional: an older engine does not send them)
+  siteRules?: SiteRule[] | null;
+  favorites?: string[] | null;
+  hyUpMbps?: number; // 0 = auto
+  hyDownMbps?: number;
+  runAsAdmin?: boolean;
+  handleLinks?: boolean;
+  notify?: boolean;
 }
+
+export interface SiteRule {
+  value: string; // domain, IP or CIDR
+  action: RuleAction;
+}
+
+export type SiteState = 'ok' | 'slow' | 'blocked' | 'down';
+export interface SiteCheck { name: string; host: string; state: SiteState; ms: number; reason: string }
+/** One engine binary: name xray|singbox, version "" when not found. */
+export interface CoreInfo { name: string; version: string; license: string; sourceURL: string }
+export interface UsageDay { day: string; up: number; down: number }
+export interface ImportRequest { id: string; kind: 'subscription' | 'server' | 'profile' | string; host: string }
 
 export type ConnState = 'off' | 'connecting' | 'on' | 'switching' | 'error';
 
@@ -91,6 +116,8 @@ export interface Status {
   netBlocked?: boolean;
   /** Plain note, not an error (e.g. routing databases still loading). */
   notice?: string;
+  /** TUN chosen but no admin rights: a question to the person, not an error. */
+  needAdmin?: boolean;
 }
 
 /** Frontend view of a log line. The backend may also send plain strings. */

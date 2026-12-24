@@ -48,9 +48,21 @@ func (x *Xray) env() []string {
 var versionRe = regexp.MustCompile(`Xray (\d+\.\d+\.\d+)`)
 
 func (x *Xray) Version(ctx context.Context) (string, error) {
-	if _, err := os.Stat(x.Bin()); err != nil {
+	fi, err := os.Stat(x.Bin())
+	if err != nil {
 		return "", ErrNotInstalled
 	}
+	if v, ok := cachedVersion(x.Bin(), fi); ok {
+		return v, nil
+	}
+	v, err := x.version(ctx)
+	if err == nil {
+		storeVersion(x.Bin(), fi, v)
+	}
+	return v, err
+}
+
+func (x *Xray) version(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, x.Bin(), "version")

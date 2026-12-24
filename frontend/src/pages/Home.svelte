@@ -3,6 +3,7 @@
   import { app, api } from '../lib/store.svelte';
   import { STEPS, stepIndex, stateTitle, speed, bytes, duration, expiry, plain } from '../lib/format';
   import { advise, type ActionId } from '../lib/diagnose';
+  import { siteSummary, siteStateLabel } from '../lib/sites';
   import Icon from '../lib/ui/Icon.svelte';
   import Flag from '../lib/ui/Flag.svelte';
   import Onboarding from './Onboarding.svelte';
@@ -19,7 +20,10 @@
   const idx = $derived(stepIndex(st.step));
   const sub = $derived(app.currentSub);
   const exp = $derived(sub ? expiry(sub.expiresAt, now) : null);
-  const advice = $derived(advise(st, app.settings, !!sub?.supportURL));
+  const advice = $derived(advise(st, app.settings, !!sub?.supportURL, app.isAdmin));
+  // TUN chosen without rights: a question, not an error. Also after UAC was refused.
+  const asking = $derived(!blocked && (s === 'off' || s === 'error') && (!!st.needAdmin || !!app.adminError));
+  const denied = $derived(/отклон|отмен|cancel|1223/i.test(app.adminError));
   const auto = $derived(!app.settings?.serverID);
   const proxyMode = $derived(app.settings?.mode !== 'tun');
 
@@ -61,13 +65,14 @@
       case 'probe': await app.probeAll(''); return app.connect('');
       case 'servers': return app.go('servers');
       case 'subs': return app.go('servers');
-      case 'logs': return app.go('settings', 'logs');
+      case 'logs': return app.go('logs');
       case 'support': return sub?.supportURL && api.openURL(sub.supportURL);
       case 'updateSub': return sub && app.run('upd', () => api.UpdateSubscription(sub.id), 'Подписка обновлена');
       case 'updateCore': return app.run('core', () => api.UpdateCore(), 'Ядро обновлено');
-      case 'useProxy': await app.saveSettings({ mode: 'proxy' }); return app.connect();
+      case 'useProxy': return app.useProxy();
       case 'fragment': await app.saveSettings({ fragment: 'auto' }); return app.connect();
       case 'disconnect': return app.disconnect();
+      case 'restartAdmin': return app.restartAsAdmin();
     }
   }
 </script>
@@ -91,6 +96,32 @@
   {/if}
 
   <div class="center">
+    {#if asking}
+    <div class="ask" role="region" aria-labelledby="ask-t">
+      <span class="ask-ic" class:bad={!!app.adminError}><Icon name="shield" size={30} /></span>
+      {#if app.adminError}
+        <h1 id="ask-t">{denied ? 'Права администратора не получены' : 'Перезапуск не удался'}</h1>
+        <p class="sub">{denied ? 'Запрос Windows отклонён, Луч работает как раньше. Без прав режим TUN не включится.' : plain(app.adminError)}</p>
+      {:else}
+        <h1 id="ask-t">Для TUN нужны права администратора</h1>
+        <p class="sub">Луч перезапустится от имени администратора и сам подключится. Windows спросит разрешение.</p>
+      {/if}
+      <div class="actions">
+        <button class="btn primary" onclick={() => app.restartAsAdmin()} disabled={app.busy.admin}>
+          <span class="ic" class:spinning={app.busy.admin}><Icon name={app.busy.admin ? 'refresh' : 'shield'} size={16} /></span>{app.adminError ? 'Попробовать ещё раз' : 'Перезапустить от администратора'}
+        </button>
+        <button class="btn" onclick={() => app.useProxy()}>Подключиться через прокси</button>
+      </div>
+      <label class="always">
+        <input class="check" type="checkbox" checked={!!app.settings?.runAsAdmin} onchange={(e) => app.saveSettings({ runAsAdmin: e.currentTarget.checked })} />
+        <span>Всегда запускать от администратора, чтобы не спрашивать</span>
+      </label>
+      <details class="more why">
+        <summary>Чем отличаются режимы</summary>
+        <p>TUN пускает через VPN все программы, включая игры, и ему нужны права администратора. Прокси работает без прав, но только для браузеров и программ, которые слушают прокси Windows.</p>
+      </details>
+    </div>
+    {:else}
     <button class="power" data-s={s} class:small={failed} onclick={() => app.toggle()} aria-label={btnLabel} title={btnLabel}>
       <svg class="ring" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="48.5" pathLength="100" /></svg>
       <Icon name="power" size={failed ? 30 : 44} stroke={2} />
@@ -142,12 +173,34 @@
       <Icon name="chevron" size={15} />
     </button>
     {#if s === 'switching'}<button class="link" onclick={() => app.go('servers')}>Выбрать сервер вручную</button>{/if}
+    {/if}
+
+    {#if s === 'on' && (app.sites.length || app.busy.sites)}
+      <div class="sites" aria-live="polite">
+        {#if app.busy.sites && !app.sites.length}
+          <p class="s-sum faint">Проверяем сайты через текущий сервер…</p>
+        {:else}
+          <p class="s-sum">{siteSummary(app.sites)}</p>
+          <ul>
+            {#each app.sites as x (x.host)}
+              <li class={x.state} title="{x.host}: {siteStateLabel[x.state]}{x.reason ? `. ${plain(x.reason)}` : ''}">
+                <i aria-hidden="true"></i><span>{x.name}</span>
+                <small class="num">{x.state === 'ok' || x.state === 'slow' ? `${x.ms} мс` : siteStateLabel[x.state].toLowerCase()}</small>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <footer class="quiet num">
     {#if s === 'on'}
       <span><Icon name="arrowdown" size={14} />{speed(st.down)}</span>
       <span><Icon name="arrowup" size={14} />{speed(st.up)}</span>
+      <button class="q-btn" onclick={() => app.checkSites()} disabled={app.busy.sites} title="Открываются ли YouTube, Discord, Telegram и другие через текущий сервер">
+        <span class="ic" class:spinning={app.busy.sites}><Icon name={app.busy.sites ? 'refresh' : 'globe'} size={14} /></span>{app.sites.length ? 'Проверить снова' : 'Проверить сайты'}
+      </button>
       <i class="sep"></i>
     {/if}
     {#if sub}
@@ -165,7 +218,7 @@
 {/if}
 
 <style>
-  .home { height: 100%; display: flex; flex-direction: column; padding: 0 28px 14px; overflow-y: auto; }
+  .home { height: 100%; display: flex; flex-direction: column; padding: 12px 28px 12px; overflow-y: auto; }
   .center { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 12px 0 8px; min-height: 0; }
 
   .banner { flex: none; display: flex; align-items: center; gap: 14px; margin: 4px auto 0; width: 100%; max-width: 860px; padding: 14px 14px 14px 16px; border-radius: var(--r-md); background: var(--bad); color: #fff; }
@@ -235,10 +288,31 @@
   .failed .pill { margin-top: 18px; height: 40px; }
   .link { margin-top: 10px; }
 
-  .quiet { flex: none; display: flex; justify-content: center; align-items: center; gap: 16px; min-height: 28px; font-size: var(--t-xs); color: var(--text-2); }
+  .quiet { flex: none; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 2px 14px; min-height: 28px; white-space: nowrap; font-size: var(--t-xs); color: var(--text-2); }
   .quiet > span, .q-sub span { display: inline-flex; align-items: center; gap: 4px; }
   .q-sub { display: inline-flex; gap: 5px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; padding: 4px 6px; border-radius: var(--r-pill); }
   .q-sub:hover { color: var(--text); }
   .sep { width: 3px; height: 3px; border-radius: 50%; background: var(--text-3); opacity: .6; }
   .warn { color: var(--warn); }
+  .spinning { display: inline-flex; animation: spin 1s linear infinite; }
+
+  .ask { display: flex; flex-direction: column; align-items: center; max-width: 560px; }
+  .ask-ic { width: 76px; height: 76px; border-radius: 50%; display: grid; place-items: center; background: var(--warn-soft); color: var(--warn); }
+  .ask-ic.bad { background: var(--bad-soft); color: var(--bad); }
+  .ask h1 { margin-top: 22px; font-size: 22px; }
+  .ask .sub { max-width: 34em; }
+  .always { display: inline-flex; align-items: center; gap: 8px; margin-top: 16px; font-size: var(--t-sm); color: var(--text-2); cursor: pointer; }
+
+  .q-btn { display: inline-flex; align-items: center; gap: 5px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; padding: 4px 8px; border-radius: var(--r-pill); }
+  .q-btn:hover { color: var(--text); background: var(--state-hover); }
+  .sites { margin-top: 18px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .s-sum { margin: 0; font-size: var(--t-sm); color: var(--text-2); }
+  .sites ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; max-width: 560px; }
+  .sites li { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--r-pill); background: var(--surface); font-size: var(--t-xs); color: var(--text); }
+  :global([data-theme='light']) .sites li { box-shadow: 0 0 0 1px var(--line); }
+  .sites li i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .sites li.slow i { background: var(--warn); border-radius: 1.5px; }
+  .sites li.blocked i, .sites li.down i { background: var(--bad); width: 9px; height: 2.5px; border-radius: 1px; }
+  .sites li small { color: var(--text-2); }
+  .sites li.blocked small, .sites li.down small { color: var(--bad); }
 </style>

@@ -64,6 +64,7 @@ type Options struct {
 	MonitorActive time.Duration
 	MonitorTick   time.Duration // how often traffic counters are looked at, default 5 s
 	Recheck       time.Duration // pause before confirming a bad result, default 2 s
+	DeadRetry     time.Duration // with no working server, how often to search again, default 2 min
 	Fresh         time.Duration // probe results younger than this are trusted, default 15 min
 	// GeoRetry: pauses between attempts to download the routing databases while connected;
 	// the last one repeats until it works or the connection ends (default defaultGeoRetry).
@@ -88,6 +89,10 @@ type Options struct {
 	// OnSettings is called after settings are saved (autostart registration lives in main).
 	OnSettings func(old, new model.Settings)
 	Store      *store.Store
+	// TunCheck proves that traffic of ordinary programs goes through the TUN after
+	// connecting (default tunCheck: system DNS + HTTPS through the default route).
+	TunCheck        func(ctx context.Context, timeout time.Duration) error
+	TunCheckTimeout time.Duration // default 15 s
 	// UIReadyFile, when set (Windows check only), gets a line once the window's page has
 	// called GetStatus: proof that WebView2, the page and the Go bindings work together.
 	UIReadyFile string
@@ -154,6 +159,12 @@ func New(o Options) (*App, error) {
 	}
 	if o.IsAdmin == nil {
 		o.IsAdmin = elevate.IsAdmin
+	}
+	if o.TunCheck == nil {
+		o.TunCheck = tunCheck
+	}
+	if o.TunCheckTimeout == 0 {
+		o.TunCheckTimeout = 15 * time.Second
 	}
 	if o.NetworkID == nil {
 		o.NetworkID = prober.NetworkID
@@ -236,7 +247,12 @@ func Startup(a *App) error {
 		a.logf("app", "%v", err)
 	}
 	withCountry(st.Servers) // 0.1.0 kept emoji flags in names and no Country
+	migrated := liftOldHy1Gate(st.Servers)
 	a.mu.Lock()
+	if migrated > 0 {
+		a.st = st
+		a.saveLocked()
+	}
 	if len(st.LabelKey) == 0 {
 		st.LabelKey = make([]byte, 32)
 		_, _ = rand.Read(st.LabelKey)
@@ -248,6 +264,9 @@ func Startup(a *App) error {
 	a.redact.SetKnown(st.Servers, st.Subscriptions, st.Profiles)
 	a.mu.Unlock()
 	a.logf("app", "%s %s, %s/%s, данные: %s", brand.Name, brand.Version, runtime.GOOS, runtime.GOARCH, a.store.Dir())
+	if migrated > 0 {
+		a.logf("app", "Hysteria 1 теперь пробная: включено сохранённых серверов: %d", migrated)
+	}
 	if err := a.opt.SysProxy.Recover(); err != nil {
 		a.logf("app", "восстановление системного прокси после сбоя: %v", err)
 	}
@@ -592,7 +611,12 @@ func (a *App) SaveSettings(s model.Settings) error {
 	a.st.Settings = s
 	a.saveLocked()
 	connected := a.conn != nil
+	// The "TUN needs administrator rights" question is stale once TUN is switched off.
+	staleAsk := s.Mode != "tun" && a.status.NeedAdmin
 	a.mu.Unlock()
+	if staleAsk {
+		a.setStatus(func(st *model.Status) { st.NeedAdmin = false })
+	}
 	if a.opt.OnSettings != nil {
 		a.opt.OnSettings(old, s)
 	}
@@ -890,6 +914,10 @@ func (a *App) ExportDiagnostics() (string, error) {
 	ver, verr := a.CoreVersion()
 	fmt.Fprintf(&b, "%s %s, %s/%s\n", brand.Name, brand.Version, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Xray: %s %v\n", ver, errOrEmpty(verr))
+	if a.opt.SingBox != nil {
+		sv, serr := a.opt.SingBox.Version(a.ctx())
+		fmt.Fprintf(&b, "sing-box: %s %v\n", sv, errOrEmpty(serr))
+	}
 	fmt.Fprintf(&b, "Права администратора: %v\n", a.opt.IsAdmin())
 	st := a.GetStatus()
 	fmt.Fprintf(&b, "Статус: %s, шаг: %s, ошибка: %s, сеть закрыта: %v\n", st.State, st.Step, st.Error, st.NetBlocked)
@@ -918,6 +946,20 @@ func (a *App) ExportDiagnostics() (string, error) {
 	for _, r := range rows {
 		fmt.Fprintf(&b, "  %-12s %-28s %-8s %s\n", r.label, r.fam, r.state, r.reason)
 	}
+	a.mu.Lock()
+	c := a.conn
+	a.mu.Unlock()
+	if c != nil {
+		c.mu.Lock()
+		fmt.Fprintf(&b, "Подключение: режим=%s ядро=%s sing-box=%v фрагментация=%v интерфейс=%q переключений=%d\n",
+			c.mode, nameOr(c.server.Core, "xray"), c.sb != nil, c.fragment, c.bindIface, c.switchN)
+		c.mu.Unlock()
+		if c.elev != nil {
+			fmt.Fprintf(&b, "Kill switch (наши фильтры WFP): закрыто=%v\n", c.elev.Guard().Blocked())
+		}
+	}
+	b.WriteString("\nСеть (адаптеры, маршруты, DNS):\n")
+	b.WriteString(netDiag())
 	b.WriteString("\nЖурнал:\n")
 	for _, l := range a.logs.last(1000) {
 		b.WriteString(l + "\n")

@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"log"
@@ -25,6 +26,8 @@ import (
 	"luch/internal/linkreg"
 	"luch/internal/model"
 	"luch/internal/store"
+	"luch/internal/sysproxy"
+	"luch/internal/tun"
 )
 
 //go:embed all:frontend/dist
@@ -53,6 +56,9 @@ func main() {
 	sid, err := elevate.UserSID()
 	if err != nil {
 		log.Fatal(err)
+	}
+	if l.restoreProxy {
+		os.Exit(restoreProxy(sid))
 	}
 	if l.elevatedFrom != 0 {
 		// Elevated copy from RestartAsAdmin: same account, or the keys in data/ are unreadable.
@@ -240,6 +246,9 @@ func main() {
 	if err := app.Startup(svc); err != nil {
 		log.Printf("запуск: %v", err)
 	}
+	if elevate.IsAdmin() {
+		go func() { _ = elevate.DeleteTask(elevate.TaskOldHelper) }() // 0.2.0 helper, no longer used
+	}
 	settings := svc.GetSettings()
 	bg := windowBackground(settings.Theme)
 
@@ -304,6 +313,24 @@ func main() {
 	if err := wapp.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// restoreProxy runs once at logon after a crash with the system proxy on (RunOnce): puts the
+// old proxy settings back unless a Luch is already running (it handles that itself).
+func restoreProxy(sid string) int {
+	inst, ok, err := elevate.Acquire(sid)
+	if err != nil || !ok {
+		return 0
+	}
+	defer inst.Release()
+	dataDir := store.DataDir()
+	if d := os.Getenv("LUCH_DATA_DIR"); d != "" {
+		dataDir = d
+	}
+	if err := sysproxy.New(dataDir).Recover(); err != nil {
+		return 1
+	}
+	return 0
 }
 
 func serverName(svc *app.App, id string) string {
@@ -385,6 +412,11 @@ func devOverrides(o *app.Options) {
 	}
 	o.OpenLocalProxy = os.Getenv("LUCH_LOCAL_PROXY_NOAUTH") == "1"
 	o.UIReadyFile = os.Getenv("LUCH_UI_READY_FILE")
+	if os.Getenv("LUCH_LAB_NOT_ADMIN") == "1" {
+		// Linux lab runs as root: behave like a normal Windows user for the TUN question.
+		o.IsAdmin = func() bool { return false }
+		o.OpenElevated = func(context.Context, tun.Options) (tun.Elevated, error) { return nil, tun.ErrNeedAdmin }
+	}
 	for env, dst := range map[string]*time.Duration{"LUCH_MONITOR": &o.Monitor, "LUCH_MONITOR_ACTIVE": &o.MonitorActive, "LUCH_MONITOR_TICK": &o.MonitorTick} {
 		if d, err := time.ParseDuration(os.Getenv(env)); err == nil {
 			*dst = d

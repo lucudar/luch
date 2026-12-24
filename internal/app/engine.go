@@ -47,6 +47,18 @@ type connection struct {
 	geoReady bool
 	switchN  int
 	fragment bool // the running core fragments the TLS ClientHello
+
+	// dead: the current server stopped passing traffic and nothing replaced it. The status
+	// is "error" (never "on" over dead traffic) while the core stays up, so the monitor can
+	// see the server come back. deadPick throttles the search for a replacement meanwhile.
+	dead     bool
+	deadPick time.Time
+}
+
+func (c *connection) isDead() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dead
 }
 
 func (c *connection) sysOn() bool {
@@ -207,6 +219,17 @@ func (a *App) Connect(serverID string) error {
 	if err := a.startOn(c, server); err != nil {
 		return fail(atStep(StepCore, err))
 	}
+	if c.mode == "tun" {
+		// The core runs and the server passed a real-traffic probe; now prove that traffic
+		// of ordinary programs really goes through the TUN (routes, DNS). If not within
+		// TunCheckTimeout, everything is rolled back (adapter, routes and filters go with
+		// the core and our WFP session) and the reason is shown.
+		a.step(model.StateConnecting, StepCheck, "Проверяю, что трафик программ идёт через TUN")
+		if err := a.opt.TunCheck(ctx, a.opt.TunCheckTimeout); err != nil {
+			a.logf("app", "TUN не пропустил трафик, откатываю: %v", err)
+			return fail(atStep(StepCheck, fmt.Errorf("TUN поднялся, но трафик через него не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения; режим «Системный прокси» должен работать", int(a.opt.TunCheckTimeout.Seconds()), err)))
+		}
+	}
 	if c.mode == "proxy" {
 		err := a.opt.SysProxy.Set(sysproxy.Config{HTTP: fmt.Sprintf("127.0.0.1:%d", c.httpPort), Socks: fmt.Sprintf("127.0.0.1:%d", c.socksPort), Bypass: sysproxy.DefaultBypass})
 		switch {
@@ -325,8 +348,9 @@ func (a *App) pickServer(ctx context.Context, avoid map[string]bool, exclude str
 	fresh := func(p model.Probe) bool { return p.At > 0 && now-p.At < int64(a.opt.Fresh.Seconds()) }
 
 	ranked := prober.Rank(all, probes, avoid)
-	// Trust a fresh good result only if it is the top of the ranking.
-	if p := probes[ranked[0].ID]; fresh(p) && prober.Usable(p.State) && !avoid[prober.Family(ranked[0])] {
+	// Trust a fresh good result only if it is the top of the ranking. A last-resort server
+	// (Hysteria 1) on top means the others looked bad: check them all again first.
+	if p := probes[ranked[0].ID]; fresh(p) && prober.Usable(p.State) && !avoid[prober.Family(ranked[0])] && !prober.LastResort(ranked[0]) {
 		return a.confirm(ctx, ranked, probes, avoid)
 	}
 	a.step(currentState(a), StepServer, fmt.Sprintf("Проверяю серверы реальным трафиком (%d)", len(all)))
@@ -339,8 +363,7 @@ func (a *App) pickServer(ctx context.Context, avoid map[string]bool, exclude str
 		probes[p.ServerID] = p
 	}
 	ranked = prober.Rank(all, probes, avoid)
-	best := ranked[0]
-	if p := probes[best.ID]; prober.Usable(p.State) {
+	if best, ok := firstUsable(ranked, probes); ok {
 		return best, nil
 	}
 	return model.Server{}, noServerError(res)
@@ -365,11 +388,21 @@ func (a *App) confirm(ctx context.Context, ranked []model.Server, probes map[str
 	for _, p := range res {
 		probes[p.ServerID] = p
 	}
-	r := prober.Rank(ranked, probes, avoid)
-	if prober.Usable(probes[r[0].ID].State) {
-		return r[0], nil
+	if best, ok := firstUsable(prober.Rank(ranked, probes, avoid), probes); ok {
+		return best, nil
 	}
 	return model.Server{}, noServerError(res)
+}
+
+// firstUsable is the best ranked server whose probe passed. Servers left unprobed (beyond
+// the first 40) can rank above a last-resort one without having passed anything.
+func firstUsable(ranked []model.Server, probes map[string]model.Probe) (model.Server, bool) {
+	for _, s := range ranked {
+		if prober.Usable(probes[s.ID].State) {
+			return s, true
+		}
+	}
+	return model.Server{}, false
 }
 
 func currentState(a *App) string {
@@ -731,6 +764,7 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 	old, st, oldSB := c.inst, c.stats, c.sb
 	c.inst, c.stats, c.sb = nil, nil, nil
 	c.switchN++
+	c.dead = false
 	c.mu.Unlock()
 	if st != nil {
 		st.Close()
@@ -906,6 +940,9 @@ func (a *App) monitor(c *connection) {
 			return
 		}
 		if (prober.Usable(p.State) || p.State == model.ProbeUnknown) && !(p.Fragment && !frag) {
+			if prober.Usable(p.State) && a.revived(c, srv) {
+				continue
+			}
 			if a.GetStatus().Error != "" && a.GetStatus().State == model.StateOn {
 				a.setStatus(func(s *model.Status) { s.Error = ""; s.Step = "" })
 			}
@@ -931,11 +968,18 @@ func (a *App) monitor(c *connection) {
 		}
 		a.logf("app", "сервер %s: %s — %s", nameOr(srv.Name, "текущий"), p.State, p.Reason)
 		if !c.auto {
-			a.setStatus(func(s *model.Status) {
-				s.Step = StepCheck
-				s.Error = "Выбранный сервер не пропускает трафик: " + p.Reason + ". Включите «Авто», чтобы клиент сам переключался."
-			})
+			// A server picked by hand is never replaced: reconnect to it once, then say so.
+			if !c.isDead() {
+				a.reviveOrDie(c, srv, p, "Выбранный сервер не пропускает трафик: "+p.Reason+". Включите «Авто», чтобы клиент сам переключался, или «Отключить», чтобы вернуть обычный интернет.")
+			}
+			pol.probed(time.Now())
 			continue
+		}
+		c.mu.Lock()
+		wait := c.dead && time.Since(c.deadPick) < a.deadRetry()
+		c.mu.Unlock()
+		if wait {
+			continue // already searched a moment ago and found nothing
 		}
 		a.autoSwitch(c, srv, p)
 		pol.probed(time.Now())
@@ -960,14 +1004,19 @@ func (a *App) autoSwitch(c *connection, from model.Server, why model.Probe) {
 	}
 	avoid := map[string]bool{prober.Family(from): true}
 	next, err := a.pickServer(c.ctx, avoid, from.ID)
+	c.mu.Lock()
+	c.deadPick = time.Now()
+	c.mu.Unlock()
 	if err != nil {
 		a.logf("app", "замены нет: %v", err)
 		a.unblockIfAllowed(c, ks)
-		a.setStatus(func(s *model.Status) {
-			s.State = model.StateOn
-			s.Step = StepCheck
-			s.Error = "Сервер не пропускает трафик, замены нет: " + err.Error()
-		})
+		if c.isDead() {
+			a.markDead(c, "Сервер не пропускает трафик, замены нет: "+err.Error())
+			return
+		}
+		a.connectMu.Unlock()
+		a.reviveOrDie(c, from, why, "Сервер не пропускает трафик, замены нет: "+err.Error())
+		a.connectMu.Lock()
 		return
 	}
 	if err := a.switchTo(c, next, fmt.Sprintf("Переключаюсь на %s (%s)", nameOr(next.Name, next.Address), prober.Family(next))); err != nil {
@@ -976,6 +1025,81 @@ func (a *App) autoSwitch(c *connection, from model.Server, why model.Probe) {
 		return
 	}
 	a.logf("app", "переключился с %s на %s", nameOr(from.Name, "сервера"), nameOr(next.Name, "другой"))
+}
+
+// reviveOrDie reconnects to the same server once (a fresh QUIC/TCP session often gets
+// through where the old one froze) and checks it with real traffic. If it is still dead, the
+// status becomes an error with msg: the screen must not say "connected" over dead traffic.
+// Must not hold connectMu.
+func (a *App) reviveOrDie(c *connection, srv model.Server, why model.Probe, msg string) {
+	a.logf("app", "переподключаюсь к %s заново", nameOr(srv.Name, "серверу"))
+	if err := a.restartSame(c, "Переподключаюсь к тому же серверу"); err != nil {
+		a.logf("app", "переподключение не удалось: %v", err)
+		a.markDead(c, msg)
+		return
+	}
+	if !a.isCurrent(c) {
+		return
+	}
+	// Not "on" until real traffic says so.
+	a.step(model.StateSwitching, StepCheck, "Проверяю сервер после переподключения")
+	p := a.probeWith(c.ctx, a.opt.Probe.Light(), []model.Server{srv})[0]
+	if c.ctx.Err() != nil {
+		return
+	}
+	if prober.Usable(p.State) {
+		a.logf("app", "после переподключения %s снова пропускает трафик", nameOr(srv.Name, "сервер"))
+		a.setStatus(func(s *model.Status) { s.State = model.StateOn; s.Step = ""; s.Error = "" })
+		return
+	}
+	a.logf("app", "после переподключения %s: %s — %s (до этого: %s)", nameOr(srv.Name, "сервер"), p.State, p.Reason, why.Reason)
+	a.markDead(c, msg)
+}
+
+// markDead keeps the core and the monitor running but shows the failure.
+func (a *App) markDead(c *connection, msg string) {
+	if !a.isCurrent(c) {
+		return
+	}
+	c.mu.Lock()
+	first := !c.dead
+	c.dead = true
+	c.mu.Unlock()
+	if first {
+		a.logf("app", "трафик не идёт: %s", msg)
+	}
+	a.setStatus(func(s *model.Status) {
+		s.State = model.StateError
+		s.Step = StepCheck
+		s.Error = msg
+		s.Up, s.Down = 0, 0
+	})
+}
+
+// revived turns a dead connection back to "on" when its server passes traffic again.
+func (a *App) revived(c *connection, srv model.Server) bool {
+	c.mu.Lock()
+	was := c.dead
+	c.dead = false
+	c.mu.Unlock()
+	if !was || !a.isCurrent(c) {
+		return false
+	}
+	a.logf("app", "сервер %s снова пропускает трафик", nameOr(srv.Name, "текущий"))
+	a.setStatus(func(s *model.Status) {
+		s.State = model.StateOn
+		s.ServerID = srv.ID
+		s.Step = ""
+		s.Error = ""
+	})
+	return true
+}
+
+func (a *App) deadRetry() time.Duration {
+	if a.opt.DeadRetry > 0 {
+		return a.opt.DeadRetry
+	}
+	return 2 * time.Minute
 }
 
 func (a *App) unblockIfAllowed(c *connection, ks bool) {
@@ -991,6 +1115,7 @@ func (a *App) statsLoop(c *connection) {
 	var lastInst core.Instance
 	var baseUp, baseDown int64
 	flushN := 0
+	quiet := false
 	st0 := a.GetStatus()
 	baseUp, baseDown = st0.UpTotal, st0.DownTotal
 	for {
@@ -1023,6 +1148,12 @@ func (a *App) statsLoop(c *connection) {
 			dd = 0
 		}
 		lastUp, lastDown = up, down
+		idle := du == 0 && dd == 0
+		if idle && quiet {
+			// Nothing moved and the speeds already read zero: no event, no re-render.
+			continue
+		}
+		quiet = idle
 		if a.usage != nil && (du > 0 || dd > 0) {
 			a.usage.Add(du, dd, time.Now())
 		}

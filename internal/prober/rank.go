@@ -42,12 +42,17 @@ func stateRank(state string) int {
 	}
 }
 
+// LastResort reports servers that automatic choice takes only when nothing else works.
+// Hysteria 1 is a trial protocol: its long transfers stalled with every client we tried, so
+// it must not win a ranking on a short probe. A server chosen by hand is not affected.
+func LastResort(s model.Server) bool { return strings.EqualFold(s.Protocol, "hysteria") }
+
 // Usable reports whether a probe state means traffic goes through.
 func Usable(state string) bool { return state == model.ProbeOK || state == model.ProbeSlow }
 
 // Rank orders servers best first using their latest probes. Servers whose family appears in
-// avoidFamilies go after every other usable server; failed servers go last. Unsupported
-// servers are dropped.
+// avoidFamilies go after every other usable server; LastResort servers go after every other
+// server that is not known to fail; failed servers go last. Unsupported servers are dropped.
 func Rank(servers []model.Server, probes map[string]model.Probe, avoidFamilies map[string]bool) []model.Server {
 	out := make([]model.Server, 0, len(servers))
 	for _, s := range servers {
@@ -61,6 +66,9 @@ func Rank(servers []model.Server, probes map[string]model.Probe, avoidFamilies m
 		avoid := 0
 		if r < 3 && avoidFamilies[Family(s)] {
 			avoid = 1
+		}
+		if r < 3 && LastResort(s) {
+			avoid = 2
 		}
 		fb := p.FirstByteMs
 		if fb == 0 {

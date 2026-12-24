@@ -1,7 +1,8 @@
 <script lang="ts">
   import { app, api } from '../lib/store.svelte';
   import { summarize } from '../lib/routing';
-  import type { AppRule, ProcessInfo, RuleAction } from '../lib/types';
+  import { parseSiteRule, addRule as addSite } from '../lib/sites';
+  import type { AppRule, ProcessInfo, RuleAction, SiteRule } from '../lib/types';
   import Icon from '../lib/ui/Icon.svelte';
   import Segmented from '../lib/ui/Segmented.svelte';
 
@@ -10,6 +11,18 @@
   let picking = $state(false);
   let procs = $state<ProcessInfo[]>([]);
   let q = $state('');
+  let site = $state('');
+  let siteAction = $state<RuleAction>('proxy');
+  let siteErr = $state('');
+  const siteRules = $derived<SiteRule[]>(app.settings?.siteRules ?? []);
+  function saveSites(r: SiteRule[]) { void app.saveSettings({ siteRules: r }); }
+  function addSiteRule() {
+    const r = parseSiteRule(site);
+    if ('error' in r) { siteErr = r.error; return; }
+    siteErr = '';
+    saveSites(addSite(siteRules, r.value, siteAction));
+    site = '';
+  }
 
   const profile = $derived(app.profiles.find((p) => p.id === app.settings?.profileID) ?? app.profiles[0]);
   const sum = $derived(summarize(profile?.raw));
@@ -40,7 +53,12 @@
   }
 </script>
 
-<h2 class="section-title">Сайты</h2>
+<div class="page">
+<div class="wrap">
+<header class="page-head"><h1>Маршруты</h1></header>
+<p class="lead">Что идёт через VPN, а что напрямую. Порядок важности: программы, затем свои правила сайтов, затем профиль.</p>
+
+<h2 class="section-title">Профиль сайтов</h2>
 <div class="card group">
   {#each app.profiles as p (p.id)}
     <button class="prof" class:sel={profile?.id === p.id} onclick={() => app.saveSettings({ profileID: p.id })} role="radio" aria-checked={profile?.id === p.id}>
@@ -70,6 +88,28 @@
     <p>{sum.rest === 'direct' ? 'Всё неперечисленное идёт напрямую.' : 'Всё неперечисленное идёт через VPN.'}{#if sum.dns}{' '}DNS для VPN: <span class="num">{sum.dns}</span>.{/if}</p>
   </details>
 {/if}
+
+<h2 class="section-title">Свои правила для сайтов</h2>
+<div class="card group">
+  {#each siteRules as r, i (r.value)}
+    <div class="rule">
+      <span class="app-ic"><Icon name="globe" size={16} /></span>
+      <span class="pname num">{r.value}</span>
+      <Segmented size="sm" value={r.action} options={actions} label={`Правило для ${r.value}`}
+        onchange={(v) => saveSites(siteRules.map((x, j) => (j === i ? { ...x, action: v } : x)))} />
+      <button class="btn ghost icon sm" aria-label="Убрать правило {r.value}" title="Убрать" onclick={() => saveSites(siteRules.filter((_, j) => j !== i))}><span class="ic"><Icon name="x" size={14} /></span></button>
+    </div>
+  {:else}
+    <p class="empty">Своих правил нет: сайты идут по профилю</p>
+  {/each}
+  <form class="site-add" onsubmit={(e) => { e.preventDefault(); addSiteRule(); }}>
+    <input class="field" bind:value={site} oninput={() => (siteErr = '')} placeholder="Сайт, IP или подсеть: youtube.com, 1.2.3.4, 10.0.0.0/8" spellcheck="false" aria-label="Сайт для правила" aria-invalid={!!siteErr} />
+    <Segmented size="sm" value={siteAction} options={actions} label="Куда направить сайт" onchange={(v) => (siteAction = v)} />
+    <button class="btn primary sm" disabled={!site.trim()}>Добавить</button>
+  </form>
+  {#if siteErr}<p class="err" role="alert">{siteErr}</p>{/if}
+</div>
+<p class="foot">Поддомены тоже попадают под правило: youtube.com включает m.youtube.com</p>
 
 <h2 class="section-title">Программы</h2>
 {#if !tun}
@@ -111,9 +151,16 @@
   {/if}
 </div>
 <p class="foot">Правило программы важнее правил сайтов</p>
+</div>
+</div>
 
 <style>
   .group { padding: 4px; }
+  .lead { margin: -6px 4px 0; font-size: var(--t-sm); color: var(--text-2); }
+  .page-head { margin-bottom: 14px; }
+  .site-add { display: flex; gap: 8px; align-items: center; padding: 6px; }
+  .site-add input { height: 32px; border-radius: var(--r-pill); padding-left: 14px; }
+  .err { margin: 0 14px 8px; font-size: var(--t-xs); color: var(--bad); }
   .prof { width: 100%; display: flex; gap: 14px; align-items: center; padding: 11px 14px; border: 0; border-radius: 12px; background: transparent; cursor: pointer; text-align: left; color: var(--text); }
   .prof:hover { background: var(--state-hover); }
   .prof.add { color: var(--text-2); gap: 10px; font-size: var(--t-sm); }

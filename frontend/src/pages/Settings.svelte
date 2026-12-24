@@ -3,31 +3,27 @@
   import Icon from '../lib/ui/Icon.svelte';
   import Segmented from '../lib/ui/Segmented.svelte';
   import Toggle from '../lib/ui/Toggle.svelte';
-  import Routing from './Routing.svelte';
-  import Logs from './Logs.svelte';
 
   const s = $derived(app.settings);
   const fps = [
     { v: 'chrome', l: 'Chrome' }, { v: 'firefox', l: 'Firefox' }, { v: 'edge', l: 'Edge' }, { v: 'safari', l: 'Safari' },
     { v: 'ios', l: 'iOS' }, { v: 'android', l: 'Android' }, { v: 'randomized', l: 'Случайный' },
   ];
+  const xray = $derived(app.cores.find((c) => c.name === 'xray'));
+  const sb = $derived(app.cores.find((c) => c.name === 'singbox'));
+  const xrayVer = $derived(xray?.version || app.coreVersion.replace(/^xray\s*/i, ''));
+  const mbps = (v: string) => Math.max(0, Math.min(10000, Math.round(+v || 0)));
   async function updateCore() {
     const v = await app.run('core', () => api.UpdateCore());
-    if (v !== undefined) { app.coreVersion = (await api.CoreVersion().catch(() => app.coreVersion)) || app.coreVersion; app.toast('ok', 'Ядро обновлено, подпись проверена'); }
+    if (v !== undefined) { app.coreVersion = (await api.CoreVersion().catch(() => app.coreVersion)) || app.coreVersion; await app.loadCores(); app.toast('ok', 'Ядро обновлено, подпись проверена'); }
   }
 </script>
 
-<div class="page" class:logs-page={app.settingsTab === 'logs'}>
+<div class="page">
   <div class="wrap">
-    <header class="page-head">
-      <h1>Настройки</h1>
-      <Segmented value={app.settingsTab} label="Раздел настроек" onchange={(v) => (app.settingsTab = v)}
-        options={[{ value: 'main', label: 'Основные' }, { value: 'routing', label: 'Маршруты' }, { value: 'logs', label: 'Журнал' }]} />
-    </header>
+    <header class="page-head"><h1>Настройки</h1></header>
 
-    {#if app.settingsTab === 'routing'}<Routing />
-    {:else if app.settingsTab === 'logs'}<Logs />
-    {:else if s}
+    {#if s}
       <h2 class="section-title">Подключение</h2>
       <div class="card group">
         <div class="row">
@@ -37,11 +33,18 @@
             <details class="more">
               <summary>Подробнее</summary>
               <p><b>Системный прокси</b> работает без прав администратора. Windows не умеет прокси с паролем, поэтому им может воспользоваться любая программа на этом компьютере. Правила для программ в этом режиме не работают.</p>
-              <p><b>TUN</b> заворачивает в туннель весь трафик. При первом подключении Windows один раз спросит права администратора.</p>
+              <p><b>TUN</b> заворачивает в туннель весь трафик. Ему нужны права администратора: Луч предложит перезапуститься с ними, Windows спросит разрешение.</p>
             </details>
           </div>
           <Segmented value={s.mode} label="Режим" onchange={(v) => app.saveSettings({ mode: v })}
             options={[{ value: 'proxy', label: 'Прокси' }, { value: 'tun', label: 'TUN' }]} />
+        </div>
+        <div class="row">
+          <div class="txt">
+            <b>Всегда запускать от администратора</b>
+            <p>Для TUN: Windows спросит один раз, дальше Луч стартует с правами сам{#if app.isAdmin !== undefined}. Сейчас {app.isAdmin ? 'права есть' : 'прав нет'}{/if}</p>
+          </div>
+          <Toggle label="Всегда запускать от администратора" checked={!!s.runAsAdmin} onchange={(v) => app.saveSettings({ runAsAdmin: v })} />
         </div>
         <div class="row">
           <div class="txt"><b>Подключаться при запуске</b><p>К последнему рабочему серверу</p></div>
@@ -85,9 +88,24 @@
         </div>
         <div class="row">
           <div class="txt"><b>Отпечаток TLS</b><p>Под какой браузер маскироваться, если подписка не задала свой</p></div>
-          <select class="field sel" value={s.fingerprint} onchange={(e) => app.saveSettings({ fingerprint: e.currentTarget.value })} aria-label="Отпечаток TLS">
+          <select class="field fsel" value={s.fingerprint} onchange={(e) => app.saveSettings({ fingerprint: e.currentTarget.value })} aria-label="Отпечаток TLS">
             {#each fps as f}<option value={f.v}>{f.l}</option>{/each}
           </select>
+        </div>
+
+        <div class="row">
+          <div class="txt">
+            <b>Скорость для Hysteria</b>
+            <p>Пусто или 0: авто. Указывайте реальную скорость своего интернета, завышенная замедляет</p>
+            <details class="more"><summary>Подробнее</summary><p>Hysteria 2 в режиме «авто» подбирает скорость сама. Hysteria 1 берёт скорость из ссылки, а если её там нет, 20 Мбит/с на отдачу и 50 на загрузку.</p></details>
+          </div>
+          <div class="hy">
+            <label><span>Загрузка</span><input class="field num" type="number" min="0" max="10000" inputmode="numeric" placeholder="авто"
+              value={s.hyDownMbps || ''} onchange={(e) => app.saveSettings({ hyDownMbps: mbps(e.currentTarget.value) })} aria-label="Скорость загрузки Hysteria, Мбит/с" /></label>
+            <label><span>Отдача</span><input class="field num" type="number" min="0" max="10000" inputmode="numeric" placeholder="авто"
+              value={s.hyUpMbps || ''} onchange={(e) => app.saveSettings({ hyUpMbps: mbps(e.currentTarget.value) })} aria-label="Скорость отдачи Hysteria, Мбит/с" /></label>
+            <span class="unit">Мбит/с</span>
+          </div>
         </div>
       </div>
 
@@ -99,8 +117,24 @@
             options={[{ value: 'system', label: 'Как в Windows' }, { value: 'light', label: 'Светлая' }, { value: 'dark', label: 'Тёмная' }]} />
         </div>
         <div class="row">
-          <div class="txt"><b>Ядро</b><p class="num">{app.coreVersion || 'не найдено'}, подпись файла проверяется</p></div>
-          <button class="btn" onclick={updateCore} disabled={app.busy.core}><span class="ic" class:spinning={app.busy.core}><Icon name="download" size={16} /></span>{app.busy.core ? 'Обновляем…' : 'Обновить'}</button>
+          <div class="txt"><b>Уведомления</b><p>Сообщать, когда Луч сам сменил сервер или потерял связь</p></div>
+          <Toggle label="Уведомления" checked={!!s.notify} onchange={(v) => app.saveSettings({ notify: v })} />
+        </div>
+        <div class="row">
+          <div class="txt"><b>Ссылки из браузера</b><p>Открывать в Луче ссылки luch://. Ссылки happ:// и incy:// тоже, но только если Happ и INCY не установлены: иначе они остаются за ними. Перед добавлением Луч всегда спросит</p></div>
+          <Toggle label="Ссылки из браузера" checked={!!s.handleLinks} onchange={(v) => app.saveSettings({ handleLinks: v })} />
+        </div>
+        <div class="row">
+          <div class="txt">
+            <b>Ядра</b>
+            <ul class="cores num">
+              <li><span class="cn">Xray</span><span>{xrayVer || 'не найдено'}</span><span class="lic">{xray?.license || 'MPL-2.0'}</span></li>
+              <li><span class="cn">sing-box</span><span class:faint={!sb?.version}>{sb ? sb.version || 'не найдено' : 'версия неизвестна'}</span><span class="lic">{sb?.license || 'GPL-3.0'}</span></li>
+            </ul>
+            <p>Ядра работают отдельными программами, их код в Луч не входит. Подпись и контрольная сумма файлов проверяются, sing-box обновляется вместе с Лучом.
+              sing-box распространяется по GPL-3.0{#if sb?.sourceURL}: <button class="link src" onclick={() => api.openURL(sb.sourceURL)}>исходники sing-box {sb.version}</button>{/if}.</p>
+          </div>
+          <button class="btn" onclick={updateCore} disabled={app.busy.core}><span class="ic" class:spinning={app.busy.core}><Icon name="download" size={16} /></span>{app.busy.core ? 'Обновляем…' : 'Обновить Xray'}</button>
         </div>
       </div>
     {/if}
@@ -108,8 +142,6 @@
 </div>
 
 <style>
-  .logs-page { display: flex; flex-direction: column; overflow: hidden; }
-  .logs-page .wrap { width: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .page-head h1 { flex: none; }
   .group { padding: 0 18px; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 14px 0; }
@@ -121,6 +153,15 @@
   .txt details p { font-size: var(--t-xs); }
   .limit { display: flex; gap: 6px; align-items: center; color: var(--warn) !important; font-size: var(--t-xs) !important; margin-top: 4px !important; }
   .limit :global(svg) { flex: none; }
-  .sel { width: 150px; height: 34px; padding: 0 10px; border-radius: var(--r-pill); }
+  .cores { list-style: none; margin: 6px 0 4px; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: var(--t-sm); }
+  .cores li { display: grid; grid-template-columns: 72px auto auto; justify-content: start; gap: 10px; align-items: baseline; }
+  .cn { color: var(--text); font-weight: 500; }
+  .lic { font-size: 11px; color: var(--text-2); padding: 0 7px; border-radius: var(--r-pill); box-shadow: inset 0 0 0 1px var(--line-strong); }
+  .src { font-size: inherit; text-decoration: underline; text-underline-offset: 2px; }
+  .hy { display: flex; align-items: flex-end; gap: 8px; flex: none; }
+  .hy label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-2); }
+  .hy input { width: 84px; height: 34px; border-radius: var(--r-pill); text-align: center; }
+  .unit { font-size: var(--t-xs); color: var(--text-2); padding-bottom: 8px; }
+  .fsel { width: 150px; height: 34px; padding: 0 10px; border-radius: var(--r-pill); }
   .spinning { display: inline-flex; animation: spin 1s linear infinite; }
 </style>

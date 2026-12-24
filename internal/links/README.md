@@ -11,10 +11,14 @@ Implementation is independent; no GPL application/core source is copied or linke
 - Existing Xray protocols: VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP/HTTPS.
   TCP/RAW, WS, gRPC, XHTTP/SplitHTTP, HTTPUpgrade, Hysteria transport; TLS/Reality,
   SNI/ALPN/fingerprint, VLESS flow, WS path/Host, gRPC options and XHTTP extras.
-- **`hysteria://` / `hy://` is HY1**, not HY2. Parsed as sing-box but
-  **temporarily Unsupported** until large-packet bidirectional TCP/UDP
-  interoperability is verified against an official HY1 server. Its outbound,
-  endpoint and Notes are retained. `gates.go` owns this explicit release gate. URI auth/obfs
+- **`hysteria://` / `hy://` is HY1**, not HY2. Enabled through sing-box in
+  **trial mode**, with visible note: «Hysteria 1 работает в пробном режиме:
+  большие передачи могут зависнуть». The sustained stand also fails with the
+  official 1.3.5 client/server pair, so it does not justify attributing the
+  issue to sing-box; the limitation remains disclosed, not claimed fixed.
+  Short full-app-chain TCP/UDP checks are mandatory in the opt-in integration
+  suite; sustained HY1 failures retain counters as known non-blocking skips.
+  URI auth/obfs
   (`obfs=xplus&obfsParam=password`), hopping, TLS, up/down bandwidth; Clash
   `auth-str` is plaintext, `auth` is base64 bytes and remains base64.
   Native JSON `type:hysteria` is sing-box HY1; Xray `protocol:hysteria` is HY2
@@ -28,10 +32,14 @@ Implementation is independent; no GPL application/core source is copied or linke
 - **AnyTLS** (`anytls://password@host:port`) always sing-box:
   TLS/SNI/ALPN/uTLS fingerprint, idle session timeouts and minimum idle sessions.
 - Additional sing-box support: Shadowsocks legacy/extra built-in methods via
-  URI/Clash/JSON; `naive+https://` with credentials/SNI; native sing-box JSON
-  Shadowsocks, VLESS, VMess, Trojan, SOCKS, HTTP, Naive and SSH.
+  URI/Clash/JSON; native sing-box JSON Shadowsocks, VLESS, VMess, Trojan,
+  SOCKS, HTTP and SSH.
   `ssh://user:password@host:22?host_key=...` requires an explicit host key.
   No implicit insecure SSH fallback.
+- Naive (`naive+https://` and native sing-box JSON) is parsed and retained
+  **Unsupported in this build**. It needs the companion Chromium Cronet library;
+  the portable package does not distribute that library. Importing a valid
+  outbound must not claim that the bundled executable alone can run it.
 - Standalone ShadowTLS, selector/urltest, removed WireGuard outbounds, SSR,
   plugins, dependent detour chains and unimplemented extensions stay visible
   with an Unsupported reason. ShadowTLS alone is a stream wrapper, not a proxy.

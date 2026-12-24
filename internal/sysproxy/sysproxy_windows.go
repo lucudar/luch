@@ -161,7 +161,35 @@ func (m *Manager) Set(c Config) error {
 	if e != nil {
 		return errors.Join(e, m.restoreLocked())
 	}
+	setRunOnce()
 	return nil
+}
+
+// A safety net for a crash or power loss while the proxy is on: Windows runs this once at
+// the next logon and Luch puts the old proxy settings back even if nobody starts it.
+const runOnceKey = `Software\Microsoft\Windows\CurrentVersion\RunOnce`
+const runOnceName = "LuchRestoreProxy"
+
+func setRunOnce() {
+	exe, err := os.Executable()
+	if err != nil || strings.HasSuffix(strings.ToLower(exe), ".test.exe") {
+		return
+	}
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, runOnceKey, registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	_ = k.SetStringValue(runOnceName, `"`+exe+`" --restore-proxy`)
+}
+
+func clearRunOnce() {
+	k, err := registry.OpenKey(registry.CURRENT_USER, runOnceKey, registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	_ = k.DeleteValue(runOnceName)
 }
 func (m *Manager) restoreLocked() error {
 	b, e := m.readBackup()
@@ -202,6 +230,7 @@ func (m *Manager) restoreLocked() error {
 	if result != nil {
 		return result
 	}
+	clearRunOnce()
 	return os.Remove(m.backupPath())
 }
 func (m *Manager) Restore() error { proxyMu.Lock(); defer proxyMu.Unlock(); return m.restoreLocked() }

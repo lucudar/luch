@@ -2,7 +2,7 @@
 // reached: ?mock=empty|off|connecting|on|switching|error|blocked|notice  (&step=sub|server|core|net|check)
 import type { Api, EventName } from './api';
 import type {
-  LogLine, Probe, ProbeState, RoutingProfile, Server, Settings, Status, Subscription,
+  LogLine, Probe, ProbeState, RoutingProfile, Server, Settings, SiteCheck, Status, Subscription, UsageDay,
 } from '../types';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -23,7 +23,13 @@ const SERVERS: Server[] = [
   srv('kz1', 's1', 'Казахстан · Алматы', 'KZ', 'vless', 'tcp', 'reality'),
   srv('tr1', 's1', 'Турция · Стамбул', 'TR', 'trojan', 'tcp', 'tls'),
   srv('pl1', 's1', 'Польша · Варшава', 'PL', 'shadowsocks', 'tcp', 'none', 8388),
-  srv('jp1', 's1', 'Япония · Токио', 'JP', 'tuic', 'udp', 'tls', 443, 'Протокол TUIC не поддерживается ядром Xray'),
+  { ...srv('jp1', 's1', 'Япония · Токио', 'JP', 'tuic', 'udp', 'tls'), core: 'singbox', notes: ['Проверка сертификата отключена в ссылке: сервер могут подменить'] },
+  { ...srv('sg1', 's1', 'Сингапур · AnyTLS', 'SG', 'anytls', 'tcp', 'tls'), core: 'singbox' },
+  { ...srv('at1', 's1', 'Австрия · Вена · запасной вход через CDN для мобильных операторов', 'AT', 'trojan', 'ws', 'tls'), notes: ['Сервер проверяется по отпечатку сертификата вместо CA и имени'] },
+  // As the engine marks Hysteria 1 now (links/gates.go): closed with a reason until the second test bench passes.
+  { ...srv('hk1', 's1', 'Гонконг · Hysteria', 'HK', 'hysteria', 'udp', 'tls', 36712), core: 'singbox', unsupported: 'Hysteria 1: поддержка временно отключена до проверки передачи больших пакетов' },
+  srv('xx1', 's1', 'Резервный узел без страны для старых роутеров и приставок (медленный)', '', 'vless', 'ws', 'tls'),
+  srv('br1', 's1', 'Бразилия · Сан-Паулу', 'BR', 'ssh', 'tcp', 'none', 22, 'Протокол SSH не поддерживается'),
   srv('lv1', 's2', 'Латвия · Рига', 'LV', 'vless', 'xhttp', 'reality'),
   srv('ee1', 's2', 'Эстония · Таллин', 'EE', 'vless', 'tcp', 'reality'),
 ];
@@ -36,6 +42,10 @@ const PROBES: Record<string, Omit<Probe, 'serverID' | 'at'>> = {
   us1: { state: 'blocked', connectMs: 0, firstByteMs: 0, bytes: 0, kbps: 0, reason: 'Соединение сброшено сразу после TLS ClientHello' },
   kz1: { state: 'down', connectMs: 0, firstByteMs: 0, bytes: 0, kbps: 0, reason: 'Сервер не отвечает (таймаут 5 с)' },
   tr1: { state: 'unknown', connectMs: 0, firstByteMs: 0, bytes: 0, kbps: 0, reason: '' },
+  jp1: { state: 'ok', connectMs: 210, firstByteMs: 380, bytes: 262144, kbps: 12600, reason: '' },
+  sg1: { state: 'ok', connectMs: 160, firstByteMs: 300, bytes: 262144, kbps: 22800, reason: '' },
+  at1: { state: 'ok', connectMs: 70, firstByteMs: 150, bytes: 262144, kbps: 19700, reason: '' },
+  xx1: { state: 'slow', connectMs: 90, firstByteMs: 700, bytes: 262144, kbps: 900, reason: 'Скорость ниже 3 Мбит/с, первый байт через 0,7 с: сервер перегружен или далеко' },
   pl1: { state: 'blocked', connectMs: 0, firstByteMs: 0, bytes: 0, kbps: 0, reason: 'Shadowsocks без маскировки распознаётся и режется' },
   lv1: { state: 'ok', connectMs: 52, firstByteMs: 131, bytes: 262144, kbps: 28400, reason: '' },
   ee1: { state: 'slow', connectMs: 70, firstByteMs: 610, bytes: 262144, kbps: 2400, reason: 'Скорость ниже 3 Мбит/с' },
@@ -83,9 +93,9 @@ function logs(): LogLine[] {
   const t = now() - 600;
   const L = (dt: number, level: LogLine['level'], source: string, text: string): LogLine => ({ at: t + dt, level, source, text });
   return [
-    L(0, 'info', 'app', 'Луч 0.1.0 запущен, Windows 11 23H2'),
-    L(1, 'info', 'core', 'Xray 26.12.22 найден, подпись .dgst совпадает'),
-    L(2, 'info', 'subs', 'Подписка «Мой VPN»: 9 серверов, 1 не поддерживается (TUIC)'),
+    L(0, 'info', 'app', 'Луч 0.3.0 запущен, Windows 11 23H2'),
+    L(1, 'info', 'core', 'Xray 26.12.22 найден, подпись .dgst совпадает; sing-box 1.14.11 найден, контрольная сумма совпадает'),
+    L(2, 'info', 'subs', 'Подписка «Мой VPN»: 14 серверов, 2 не поддерживаются (SSH, Hysteria 1)'),
     L(3, 'warn', 'subs', 'Подписка «Резерв»: ответ 403, оставлены серверы из прошлого обновления'),
     L(5, 'info', 'prober', 'Проверка 10 серверов: качаем 256 КБ через каждый'),
     L(9, 'info', 'prober', 'Нидерланды · Амстердам: ok, 41 Мбит/с, первый байт 112 мс'),
@@ -113,16 +123,35 @@ export function createMock(scenario: string): Api {
   if (scenario !== 'empty') {
     for (const [id, p] of Object.entries(PROBES)) probes.set(id, { serverID: id, at: now() - 900, ...p });
   }
+  // ?many=600: a big subscription for performance runs (fast probes, frequent status with &fast).
+  const many = +(params.get('many') || 0);
+  if (many) {
+    const cc = ['NL', 'DE', 'FI', 'SE', 'US', 'KZ', 'TR', 'PL', 'LV', 'EE', 'FR', 'GB'];
+    const kinds = Object.keys(PROBES);
+    for (let i = 0; i < many; i++) {
+      const t = SERVERS[i % 8];
+      const id = `m${i}`;
+      const c = cc[i % cc.length];
+      servers.push({ ...t, id, subID: 's1', country: c, name: `${c} ${String(i + 1).padStart(3, '0')} · ${t.name.split(' · ')[1]} · резервный узел провайдера` });
+      const pr = PROBES[kinds[i % kinds.length]];
+      probes.set(id, { serverID: id, at: now() - 900, ...pr, kbps: pr.kbps ? Math.round(pr.kbps * (0.4 + ((i * 37) % 100) / 100)) : 0 });
+    }
+    subs[0].serverIDs = servers.filter((x) => x.subID === 's1').map((x) => x.id);
+  }
   let profiles = structuredClone(PROFILES);
   const logLines = scenario === 'empty' ? logs().slice(0, 2) : logs();
   let settings: Settings = {
-    mode: 'tun', profileID: 'roscom', serverID: '',
+    // Same as the UI shows: a fresh install is in proxy mode (&mode=tun switches, &mockSettings keeps TUN).
+    mode: params.has('mockSettings') || params.get('mode') === 'tun' ? 'tun' : 'proxy', profileID: 'roscom', serverID: '',
     appRules: [{ process: 'Telegram.exe', action: 'proxy' }, { process: 'steam.exe', action: 'direct' }, { process: 'qbittorrent.exe', action: 'direct' }],
     killSwitch: scenario === 'blocked', autoStart: false, autoConnect: true, sendHWID: false,
     fingerprint: 'chrome', fragment: 'auto', theme: params.get('theme') || 'system',
+    siteRules: [{ value: 'kinopoisk.ru', action: 'direct' }, { value: 'chatgpt.com', action: 'proxy' }, { value: 'doubleclick.net', action: 'block' }],
+    favorites: ['de1', 'fi1'], hyUpMbps: 0, hyDownMbps: 0, runAsAdmin: false, handleLinks: true, notify: true,
   };
+  let admin = params.get('admin') === '1';
 
-  const base: Status = { state: 'off', serverID: '', since: 0, up: 0, down: 0, upTotal: 0, downTotal: 0, error: '', step: '', notice: '' };
+  const base: Status = { state: 'off', serverID: '', since: 0, up: 0, down: 0, upTotal: 0, downTotal: 0, error: '', step: '', notice: '', needAdmin: false };
   const GEO_NOTICE = 'Геобазы ещё не загружены: часть российских сайтов может идти через VPN';
   let status: Status = { ...base };
   const step = params.get('step') || 'check';
@@ -151,8 +180,12 @@ export function createMock(scenario: string): Api {
       status = { ...base, state: 'error', serverID: 'nl1', step: 'core', netBlocked: true,
         error: 'ядро Xray неожиданно завершилось (код 1).' };
       break;
+    case 'needadmin':
+      status = { ...base, needAdmin: true };
+      break;
     case 'error':
-      status = { ...base, state: 'error', serverID: step === 'sub' ? '' : 'se1', step, error: ERRORS[step] ?? ERRORS.check };
+      status = { ...base, state: 'error', serverID: step === 'sub' ? '' : 'se1', step,
+        error: step === 'net' && admin ? 'Не удалось создать TUN-адаптер: Wintun занят другой программой (код 5)' : ERRORS[step] ?? ERRORS.check };
       break;
   }
 
@@ -164,7 +197,7 @@ export function createMock(scenario: string): Api {
     status = { ...status, up, down, upTotal: status.upTotal + up, downTotal: status.downTotal + down };
     emit('status', status);
   };
-  if (!params.has('still')) ticker = setInterval(tick, 1000);
+  if (!params.has('still')) ticker = setInterval(tick, params.has('fast') ? 50 : 1000);
 
   const setStatus = (s: Partial<Status>) => { status = { ...status, ...s }; emit('status', status); };
   const pushLog = (level: LogLine['level'], source: string, text: string) => {
@@ -216,6 +249,7 @@ export function createMock(scenario: string): Api {
       throw new Error('Не нашли в тексте ни ссылки подписки, ни ключей vless://, vmess://, trojan://');
     },
     async Connect(serverID) {
+      if (settings.mode === 'tun' && !admin) { setStatus({ ...base, needAdmin: true }); return; }
       const run = ++connectRun;
       const target = serverID || best();
       const steps = ['sub', 'server', 'core', 'net', 'check'];
@@ -241,7 +275,7 @@ export function createMock(scenario: string): Api {
     async ProbeAll(subID) {
       const list = servers.filter((s) => (!subID || s.subID === subID) && !s.unsupported);
       for (const s of list) {
-        await wait(260);
+        await wait(many ? 4 : 260);
         const key = s.id.split('-')[0];
         const p: Probe = { serverID: s.id, at: now(), ...(PROBES[key] ?? { state: 'unknown' as ProbeState, connectMs: 0, firstByteMs: 0, bytes: 0, kbps: 0, reason: '' }) };
         if (p.state === 'unknown') Object.assign(p, { state: 'ok', connectMs: 88, firstByteMs: 190, bytes: 262144, kbps: 18300 });
@@ -249,6 +283,57 @@ export function createMock(scenario: string): Api {
         emit('probe', p);
       }
       return list.map((s) => probes.get(s.id)!);
+    },
+    async IsAdmin() { return admin; },
+    async RestartAsAdmin(serverID) {
+      await wait(700);
+      if (params.get('uac') === 'deny') throw new Error('Запрос прав отклонён');
+      admin = true; // the "new elevated window" continues connecting
+      setStatus({ needAdmin: false });
+      void api.Connect(serverID);
+    },
+    async ProbeServer(id) {
+      await wait(900);
+      const key = id.split('-')[0];
+      const p: Probe = { serverID: id, at: now(), ...(PROBES[key] ?? { state: 'ok' as ProbeState, connectMs: 80, firstByteMs: 170, bytes: 262144, kbps: 15000, reason: '' }) };
+      probes.set(id, p);
+      emit('probe', p);
+      return p;
+    },
+    async CheckSites() {
+      await wait(1100);
+      const on = status.state === 'on';
+      const S = (name: string, host: string, state: SiteCheck['state'], ms: number, reason = ''): SiteCheck => ({ name, host, state, ms, reason });
+      return on ? [
+        S('YouTube', 'www.youtube.com', 'ok', 180), S('Discord', 'discord.com', 'ok', 210), S('Telegram', 'web.telegram.org', 'ok', 95),
+        S('Instagram', 'www.instagram.com', 'slow', 1450, 'Ответ дольше секунды'), S('ChatGPT', 'chatgpt.com', 'blocked', 0, 'Сайт не пускает из страны сервера'),
+        S('X', 'x.com', 'ok', 240),
+      ] : [
+        S('YouTube', 'www.youtube.com', 'slow', 2600, 'Замедление'), S('Discord', 'discord.com', 'blocked', 0, 'Соединение сброшено'),
+        S('Telegram', 'web.telegram.org', 'slow', 1900), S('Instagram', 'www.instagram.com', 'blocked', 0, 'Соединение сброшено'),
+        S('ChatGPT', 'chatgpt.com', 'blocked', 0, 'Сайт не пускает из России'), S('X', 'x.com', 'blocked', 0, 'Соединение сброшено'),
+      ];
+    },
+    async GetUsage(days) {
+      const out: UsageDay[] = [];
+      const d0 = new Date();
+      for (let i = days - 1; i >= 0; i--) {
+        const d = new Date(d0); d.setDate(d0.getDate() - i);
+        const k = (d.getDate() * 7919) % 100;
+        const down = scenario === 'empty' ? 0 : Math.round((0.3 + k / 40) * GB * (d.getDay() % 6 === 0 ? 1.8 : 1));
+        out.push({ day: d.toISOString().slice(0, 10), up: Math.round(down * 0.06), down });
+      }
+      return out;
+    },
+    async ImportImage(dataURL) {
+      await wait(600);
+      if (!/^data:image\//.test(dataURL)) throw new Error('Это не картинка');
+      if (params.get('qr') === 'none') throw new Error('На картинке не нашли QR-код');
+      return api.AddSubscription('https://qr.example.net/');
+    },
+    async ConfirmImport(id, accept) {
+      pushLog('info', 'app', `Ссылка из браузера ${id}: ${accept ? 'добавлена' : 'отклонена'}`);
+      if (accept) await api.AddSubscription('https://from-browser.example.net/');
     },
     async GetProbes() { return [...probes.values()].map((p) => ({ ...p })); },
     async GetSettings() { return structuredClone(settings); },
@@ -267,6 +352,12 @@ export function createMock(scenario: string): Api {
     },
     async ListProcesses() { return PROCESSES.map((name) => ({ name, path: `C:\\Program Files\\${name.replace('.exe', '')}\\${name}` })); },
     async CoreVersion() { return 'Xray 26.12.22'; },
+    async CoreVersions() {
+      return [
+        { name: 'xray', version: '26.12.22', license: 'MPL-2.0', sourceURL: 'https://github.com/XTLS/Xray-core/tree/v26.12.22' },
+        { name: 'singbox', version: params.get('singbox') ?? '1.14.11', license: 'GPL-3.0', sourceURL: 'https://github.com/SagerNet/sing-box/tree/v1.14.11' },
+      ];
+    },
     async UpdateCore() { await wait(900); return 'Xray 26.12.22'; },
     async GetLogs(n) { return structuredClone(logLines.slice(-n)); },
     async ExportDiagnostics() { await wait(400); return 'C:\\Users\\user\\Desktop\\luch-diagnostics-2026-12-23.zip'; },
@@ -284,6 +375,9 @@ export function createMock(scenario: string): Api {
     async writeClipboard(t) { try { await navigator.clipboard.writeText(t); } catch { /* ignore */ } },
     openURL(u) { window.open(u, '_blank'); },
   };
+  if (scenario === 'import' || params.has('importReq')) {
+    setTimeout(() => emit('import-request', { id: 'r1', kind: params.get('importReq') || 'subscription', host: 'sub.example.net' }), 400);
+  }
   void ticker;
   return api;
 }

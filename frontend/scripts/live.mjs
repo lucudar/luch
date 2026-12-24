@@ -34,21 +34,21 @@ page.on('websocket', (ws) => ws.on('framereceived', (f) => {
   if (m) events[m[1]] = (events[m[1]] || 0) + 1;
 }));
 const shot = async (name) => { await page.waitForTimeout(400); await page.screenshot({ path: `${out}/${name}.png` }); note(`shot ${name}`); };
-// State word of the top bar (data-word is set on every page, also where the word is hidden).
-const railText = async () => (await page.locator('.top').getAttribute('data-word')) || '';
+// State word of the sidebar (data-word is set on every page, also where the word is hidden).
+const railText = async () => (await page.locator('.side').getAttribute('data-word')) || '';
 const waitRail = async (re, ms = 90000) => {
-  await page.waitForFunction((src) => new RegExp(src).test(document.querySelector('.top')?.dataset.word || ''), re.source, { timeout: ms });
+  await page.waitForFunction((src) => new RegExp(src).test(document.querySelector('.side')?.dataset.word || ''), re.source, { timeout: ms });
 };
-// Three sections in the top bar; Settings has its own tabs (Основные, Маршруты, Журнал).
+// Sections in the left sidebar. Old calls pass a v2 Settings tab: it is its own section now.
+const NAV = { 'Главная': 'home', 'Серверы': 'servers', 'Настройки': 'settings', 'Маршруты': 'routing', 'Журнал': 'logs', 'Основные': 'settings', 'Трафик': 'stats' };
 const go = async (section, tab) => {
-  await page.locator('.top .tabs button', { hasText: section }).click();
-  if (tab) await page.getByRole('radio', { name: tab, exact: true }).click();
+  await page.locator(`.side [data-nav="${NAV[tab || section] || 'home'}"]`).click();
   await page.waitForTimeout(200);
 };
 const control = (q) => fetch(`${CONTROL}/${q}`).then((r) => r.text());
 
 await page.goto(BASE);
-await page.waitForSelector('.top', { timeout: 20000 });
+await page.waitForSelector('.side', { timeout: 20000 });
 await page.evaluate(() => document.fonts.ready);
 await shot('01-start-empty');
 
@@ -85,7 +85,10 @@ await shot('04-subscriptions');
 // Freeze the current server after 16 KB, like TSPU.
 await go('Главная');
 const before = await page.locator('.main').innerText();
-const cur = /\(([ABC])\)/.exec(before)?.[1] ?? 'A';
+// Lab servers are named "... (A)" to "... (D)" (D is the sing-box one). Freeze whichever is current;
+// no silent fallback: freezing a server that is not in use would make the switch check meaningless.
+const cur = /\(([A-Z])\)/.exec(before)?.[1];
+if (!cur) throw new Error(`current lab server not found on Home: ${before.slice(0, 200)}`);
 note(`before freeze: ${before.split('\n').slice(0, 4).join(' | ')}`);
 note(`lab: ${await control(`freeze?srv=${cur}&on=1`)}`.trim());
 const tFreeze = Date.now();
@@ -94,7 +97,7 @@ try {
   note(`switching shown ${((Date.now() - tFreeze) / 1000).toFixed(1)} s after the freeze began`);
   await shot('05-home-switching');
 } catch { note('switching state not caught on screen (too fast)'); }
-await page.waitForFunction((c) => /Подключено/.test(document.querySelector('.top')?.dataset.word || '') &&
+await page.waitForFunction((c) => /Подключено/.test(document.querySelector('.side')?.dataset.word || '') &&
   !new RegExp('\\(' + c + '\\)').test(document.querySelector('.main')?.textContent || ''), cur, { timeout: 120000, polling: 200 });
 note(`left the frozen server after ${((Date.now() - tFreeze) / 1000).toFixed(1)} s: ${(await page.locator('.main').innerText()).split('\n').slice(0, 5).join(' | ')}`);
 const t0 = traffic?.total() ?? 0;

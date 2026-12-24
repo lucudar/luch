@@ -68,6 +68,51 @@ func TestRankPrefersOtherFamilyAfterFreeze(t *testing.T) {
 	}
 }
 
+func TestRankHysteria1OnlyWhenNothingElseWorks(t *testing.T) {
+	hy1 := model.Server{ID: "hy1", Core: model.CoreSingbox, Protocol: "hysteria", Transport: "tcp", Security: "none"}
+	hy2 := model.Server{ID: "hy2", Core: model.CoreXray, Protocol: "hysteria2", Transport: "hysteria", Security: "tls"}
+	slow := model.Server{ID: "slow", Protocol: "vless", Transport: "xhttp", Security: "tls"}
+	avoided := model.Server{ID: "av", Protocol: "vless", Transport: "tcp", Security: "reality"}
+	dead := model.Server{ID: "dead", Protocol: "trojan", Transport: "ws", Security: "tls"}
+	ids := func(ss []model.Server) string {
+		out := []string{}
+		for _, s := range ss {
+			out = append(out, s.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	// Hysteria 1 is the fastest by far, yet every other working server goes first, even a
+	// slow one and one of the family being avoided.
+	probes := map[string]model.Probe{
+		"hy1":  {State: model.ProbeOK, Kbps: 900000, FirstByteMs: 5},
+		"hy2":  {State: model.ProbeOK, Kbps: 1000, FirstByteMs: 800},
+		"slow": {State: model.ProbeSlow, Kbps: 100, FirstByteMs: 3000},
+		"av":   {State: model.ProbeOK, Kbps: 50000, FirstByteMs: 20},
+		"dead": {State: model.ProbeFrozen},
+	}
+	got := Rank([]model.Server{hy1, hy2, slow, avoided, dead}, probes, map[string]bool{Family(avoided): true})
+	if g := ids(got); g != "hy2,slow,av,hy1,dead" {
+		t.Fatalf("rank = %s", g)
+	}
+	// An unprobed ordinary server still goes before a working Hysteria 1 (pickServer then
+	// takes the first usable one, so Hysteria 1 wins only if the others fail their probe).
+	got = Rank([]model.Server{hy1, slow}, map[string]model.Probe{"hy1": probes["hy1"]}, nil)
+	if g := ids(got); g != "slow,hy1" {
+		t.Fatalf("rank with unprobed = %s", g)
+	}
+	// Nothing else works: Hysteria 1 is first.
+	probes["hy2"] = model.Probe{State: model.ProbeBlocked}
+	probes["slow"] = model.Probe{State: model.ProbeDown}
+	probes["av"] = model.Probe{State: model.ProbeFrozen}
+	got = Rank([]model.Server{dead, hy2, slow, avoided, hy1}, probes, nil)
+	if got[0].ID != "hy1" {
+		t.Fatalf("nothing else works, want hy1 first, got %s", ids(got))
+	}
+	if !LastResort(hy1) || LastResort(hy2) {
+		t.Fatal("LastResort must mean Hysteria 1 only")
+	}
+}
+
 func TestBuildProbeConfig(t *testing.T) {
 	ok := model.Server{ID: "1", Outbound: json.RawMessage(`{"protocol":"vless","tag":"x","settings":{},"streamSettings":{"sockopt":{"dialerProxy":"y"}}}`)}
 	full := model.Server{ID: "2", FullConfig: json.RawMessage(`{"outbounds":[{"protocol":"freedom"},{"protocol":"trojan","settings":{}}]}`)}

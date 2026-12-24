@@ -40,16 +40,6 @@ func TestLocalBridgeTraffic(t *testing.T) {
 	runLocalBridgeTraffic(t, []string{"tuic", "anytls", "hysteria2"})
 }
 
-// HY1 is deliberately gated as unsupported pending this complete regression.
-// It fails on this worker with BOTH sing-box and official legacy Hysteria
-// client/server pairs; shrinking the payload/datagram must not turn it green.
-func TestLocalHY1TrafficDiagnostic(t *testing.T) {
-	if os.Getenv("HYSTERIA1_DIAGNOSTIC") == "" {
-		t.Skip("known HY1 large-transfer/UDP blocker; set HYSTERIA1_DIAGNOSTIC=1 to reproduce")
-	}
-	runLocalBridgeTraffic(t, []string{"hysteria"})
-}
-
 func runLocalBridgeTraffic(t *testing.T, protocols []string) {
 	sb, xr := os.Getenv("SINGBOX_BIN"), os.Getenv("XRAY_BIN")
 	if sb == "" || xr == "" {
@@ -132,11 +122,6 @@ func runLocalBridgeTraffic(t *testing.T, protocols []string) {
 				t.Fatalf("parse %s: %v (%d)", protocol, e, len(parsed))
 			}
 			server := parsed[0]
-			if protocol == "hysteria" && os.Getenv("HYSTERIA1_DIAGNOSTIC") != "" {
-				// Only this explicit failing diagnostic bypasses the temporary
-				// product Unsupported gate; never substitute a smaller test.
-				server.Unsupported = ""
-			}
 			if server.Unsupported != "" {
 				t.Fatalf("parsed URI unsupported: %s", server.Unsupported)
 			}

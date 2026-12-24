@@ -36,9 +36,21 @@ func (s *SingBox) Bin() string {
 var singVersionRe = regexp.MustCompile(`sing-box version (\d+\.\d+\.\d+)`)
 
 func (s *SingBox) Version(ctx context.Context) (string, error) {
-	if _, err := os.Stat(s.Bin()); err != nil {
+	fi, err := os.Stat(s.Bin())
+	if err != nil {
 		return "", ErrNotInstalled
 	}
+	if v, ok := cachedVersion(s.Bin(), fi); ok {
+		return v, nil
+	}
+	v, err := s.version(ctx)
+	if err == nil {
+		storeVersion(s.Bin(), fi, v)
+	}
+	return v, err
+}
+
+func (s *SingBox) version(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.Bin(), "version")

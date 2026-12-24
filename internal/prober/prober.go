@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -393,6 +394,14 @@ func (p *Prober) startCore(ctx context.Context, cfg []byte, ports []int, bad map
 	return inst, nil
 }
 
+func withTimes(r Result, tunnel, first *atomic.Int64) Result {
+	r.TunnelMs = int(tunnel.Load())
+	if v := first.Load(); v > 0 {
+		r.FirstByteMs = int(v)
+	}
+	return r
+}
+
 // ProbeVia downloads the test URL through a SOCKS5 proxy and records what happened.
 func ProbeVia(ctx context.Context, o Options, socksAddr, user, pass string, s model.Server) Result {
 	o = o.withDefaults()
@@ -437,16 +446,19 @@ func ProbeVia(ctx context.Context, o Options, socksAddr, user, pass string, s mo
 	}
 	defer tr.CloseIdleConnections()
 	t0 := time.Now()
+	// The transport may still call these after a timeout returned: keep them atomic and
+	// copy into r only when returning.
+	var tunnelMs, firstMs atomic.Int64
 	trace := &httptrace.ClientTrace{
-		GotConn:              func(httptrace.GotConnInfo) { r.TunnelMs = int(time.Since(t0).Milliseconds()) },
-		GotFirstResponseByte: func() { r.FirstByteMs = int(time.Since(t0).Milliseconds()) },
+		GotConn:              func(httptrace.GotConnInfo) { tunnelMs.Store(time.Since(t0).Milliseconds()) },
+		GotFirstResponseByte: func() { firstMs.Store(time.Since(t0).Milliseconds()) },
 	}
 	target := strings.ReplaceAll(o.URL, "{bytes}", strconv.FormatInt(o.Bytes, 10))
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, target, nil)
 	if err != nil {
 		r.Err = err
 		<-directDone
-		return r
+		return withTimes(r, &tunnelMs, &firstMs)
 	}
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", o.Bytes-1))
@@ -470,7 +482,7 @@ func ProbeVia(ctx context.Context, o Options, socksAddr, user, pass string, s mo
 	if err != nil {
 		r.Err = err
 		<-directDone
-		return r
+		return withTimes(r, &tunnelMs, &firstMs)
 	}
 	defer resp.Body.Close()
 	r.Status = resp.StatusCode
@@ -478,20 +490,24 @@ func ProbeVia(ctx context.Context, o Options, socksAddr, user, pass string, s mo
 	// Read with a stall watchdog: the freeze leaves the connection open and silent.
 	buf := make([]byte, 16<<10)
 	var firstBody time.Time
-	progress := make(chan int, 1)
-	readErr := make(chan error, 1)
+	// One channel for data and the final error keeps their order: the last chunk (often
+	// returned together with io.EOF) is always counted before the end is judged.
+	type chunk struct {
+		n   int
+		err error
+	}
+	events := make(chan chunk, 1)
 	go func() {
 		for {
 			n, err := resp.Body.Read(buf)
-			if n > 0 {
+			if n > 0 || err != nil {
 				select {
-				case progress <- n:
+				case events <- chunk{n, err}:
 				case <-ctx.Done():
 					return
 				}
 			}
 			if err != nil {
-				readErr <- err
 				return
 			}
 		}
@@ -501,26 +517,29 @@ func ProbeVia(ctx context.Context, o Options, socksAddr, user, pass string, s mo
 loop:
 	for {
 		select {
-		case n := <-progress:
-			if firstBody.IsZero() {
-				firstBody = time.Now()
+		case ev := <-events:
+			if ev.n > 0 {
+				if firstBody.IsZero() {
+					firstBody = time.Now()
+				}
+				r.Bytes += int64(ev.n)
+				if r.Bytes >= o.Bytes {
+					r.Complete = true
+					break loop
+				}
 			}
-			r.Bytes += int64(n)
-			if r.Bytes >= o.Bytes {
-				r.Complete = true
+			if ev.err != nil {
+				if errors.Is(ev.err, io.EOF) {
+					r.Complete = r.Bytes >= o.MinBytes
+				} else {
+					r.Err = ev.err
+				}
 				break loop
 			}
 			if !stall.Stop() {
 				<-stall.C
 			}
 			stall.Reset(o.StallTimeout)
-		case err := <-readErr:
-			if errors.Is(err, io.EOF) {
-				r.Complete = r.Bytes >= o.MinBytes
-			} else {
-				r.Err = err
-			}
-			break loop
 		case <-stall.C:
 			r.Stalled = true
 			break loop
@@ -538,7 +557,7 @@ loop:
 	}
 	cancel()
 	<-directDone
-	return r
+	return withTimes(r, &tunnelMs, &firstMs)
 }
 
 func isUDP(s model.Server) bool {
@@ -700,6 +719,10 @@ func WaitPorts(ctx context.Context, ports []int, inst core.Instance, timeout tim
 	deadline := time.Now().Add(timeout)
 	for _, port := range ports {
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		// Start polling fast (a core opens its ports within tens of milliseconds) and back
+		// off to 100 ms: 0.2.0 slept 100 ms before the second try, which was most of the
+		// time from Connect to "on" (measured, evidence-engine/perf).
+		wait := 5 * time.Millisecond
 		for {
 			c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
 			if err == nil {
@@ -714,7 +737,10 @@ func WaitPorts(ctx context.Context, ports []int, inst core.Instance, timeout tim
 				return errors.New("ядро завершилось сразу после запуска")
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(wait):
+			}
+			if wait < 100*time.Millisecond {
+				wait *= 2
 			}
 			if time.Now().After(deadline) {
 				return fmt.Errorf("ядро не открыло порт %d за %s", port, timeout)

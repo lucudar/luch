@@ -21,10 +21,12 @@ import (
 //	--user-sid SID              the account the old copy runs as (checked by the new one)
 //	--connect ID|auto           connect right after start
 //	--open LINK                 a link from the browser (subscription, server, profile)
+//	--restore-proxy             once at logon after a crash: put the old system proxy back
 //	--task-sync --admin 0|1 --autostart 0|1 --result FILE
 //	                            elevated one-shot: create or remove the scheduled tasks
 type launchArgs struct {
 	minimized, fromTask, taskSync bool
+	restoreProxy                  bool
 	elevatedFrom                  int
 	userSID, connect, open        string
 	admin, autostart              bool
@@ -48,6 +50,8 @@ func parseArgs(args []string) launchArgs {
 			l.fromTask = true
 		case "--task-sync":
 			l.taskSync = true
+		case "--restore-proxy":
+			l.restoreProxy = true
 		case "--elevated-from":
 			l.elevatedFrom, _ = strconv.Atoi(next(&i))
 		case "--user-sid":

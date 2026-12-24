@@ -9,7 +9,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-VERSION=${VERSION:-0.2.0}
+VERSION=${VERSION:-0.3.0}
 XRAY_TAG=${XRAY_TAG:-$(sed -n 's/.*CoreVersion = "\(v[0-9.]*\)".*/\1/p' internal/brand/brand.go)}
 OUT=${OUT:-$ROOT/../release}
 STAGE=$(mktemp -d)
@@ -39,6 +39,17 @@ WANT=$(sed -n 's/^SHA2-256= *//p' "$STAGE/xray.zip.dgst" | tr -d '\r' | tr 'A-F'
 GOT=$(sha256sum "$STAGE/xray.zip" | cut -d' ' -f1)
 [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || { echo "Xray zip checksum mismatch: $GOT != $WANT"; exit 1; }
 unzip -q -o "$STAGE/xray.zip" xray.exe wintun.dll LICENSE LICENSE-Wintun -d "$PKG/core"
+
+SB_VERSION=${SB_VERSION:-$(sed -n 's/.*SingBoxVersion = "\([0-9.]*\)".*/\1/p' internal/core/singbox.go)}
+SB_SHA256=${SB_SHA256:-8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405}
+echo "== sing-box $SB_VERSION"
+curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v$SB_VERSION/sing-box-$SB_VERSION-windows-amd64.zip" -o "$STAGE/sb.zip"
+GOT=$(sha256sum "$STAGE/sb.zip" | cut -d' ' -f1)
+[ "$GOT" = "$SB_SHA256" ] || { echo "sing-box zip checksum mismatch: $GOT != $SB_SHA256"; exit 1; }
+unzip -q -o "$STAGE/sb.zip" -d "$STAGE/sb"
+cp "$STAGE/sb/sing-box-$SB_VERSION-windows-amd64/sing-box.exe" "$PKG/core/"
+cp "$STAGE/sb/sing-box-$SB_VERSION-windows-amd64/LICENSE" "$PKG/core/LICENSE-sing-box"
+printf 'sing-box %s (GPL-3.0), официальная сборка без изменений.\r\nИсходный код этой версии: https://github.com/SagerNet/sing-box/tree/v%s\r\nАрхив исходников: https://github.com/SagerNet/sing-box/archive/refs/tags/v%s.tar.gz\r\nSHA-256 архива сборки: %s\r\n' "$SB_VERSION" "$SB_VERSION" "$SB_VERSION" "$SB_SHA256" > "$PKG/core/SOURCE-sing-box.txt"
 
 cp build/windows/README-RU.txt "$PKG/README-RU.txt"
 

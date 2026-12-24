@@ -239,7 +239,6 @@ func TestRealSingboxValidation(t *testing.T) {
 		`{"type":"tuic","server":"vpn.example","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","password":"fixture","tls":{"enabled":true}}`,
 		`{"type":"anytls","server":"vpn.example","server_port":443,"password":"fixture","tls":{"enabled":true}}`,
 		`{"type":"shadowsocks","server":"vpn.example","server_port":443,"method":"aes-128-gcm","password":"fixture"}`,
-		`{"type":"naive","server":"vpn.example","server_port":443,"username":"fixture","password":"fixture","tls":{"enabled":true}}`,
 	} {
 		in := input()
 		in.Server.SingBox = json.RawMessage(fixture)

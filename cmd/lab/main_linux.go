@@ -20,6 +20,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
@@ -117,6 +118,7 @@ func freePort() int {
 func main() {
 	xray := flag.String("xray", "xray", "xray binary")
 	control := flag.String("control", "127.0.0.1:7999", "control address")
+	singbox := flag.String("singbox", "", "sing-box binary: adds server D (AnyTLS, self-signed, only sing-box can reach it)")
 	flag.Parse()
 
 	payload := make([]byte, 4<<20)
@@ -172,8 +174,35 @@ func main() {
 	}
 	defer cmd.Process.Kill()
 
+	ports := map[string]int{"A": pA, "B": pB, "C": pC}
+	if *singbox != "" {
+		pD := freePort()
+		dir, _ := os.MkdirTemp("", "luch-lab-*")
+		kb, _ := x509.MarshalECPrivateKey(key)
+		certPath, keyPath := dir+"/cert.pem", dir+"/key.pem"
+		os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0o600)
+		_, bp, _ := net.SplitHostPort(blobLn.Addr().String())
+		bport, _ := strconv.Atoi(bp)
+		scfg := map[string]any{"log": map[string]any{"level": "warn"},
+			"inbounds": []any{map[string]any{"type": "anytls", "tag": "in", "listen": "127.0.0.1", "listen_port": pD,
+				"users": []any{map[string]any{"name": "lab", "password": uuid}},
+				"tls":   map[string]any{"enabled": true, "server_name": "localhost", "certificate_path": certPath, "key_path": keyPath}}},
+			"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+			"route":     map[string]any{"rules": []any{map[string]any{"inbound": []string{"in"}, "action": "route-options", "override_address": "127.0.0.1", "override_port": bport}}, "final": "direct"}}
+		sb, _ := json.Marshal(scfg)
+		sc := exec.Command(*singbox, "run", "-c", "stdin")
+		sc.Stdin = strings.NewReader(string(sb))
+		sc.Stdout, sc.Stderr = os.Stderr, os.Stderr
+		sc.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+		if err := sc.Start(); err != nil {
+			log.Fatal(err)
+		}
+		defer sc.Process.Kill()
+		ports["D"] = pD
+	}
 	relays := map[string]*relay{}
-	for name, port := range map[string]int{"A": pA, "B": pB, "C": pC} {
+	for name, port := range ports {
 		l, _ := net.Listen("tcp", "127.0.0.1:0")
 		relays[name] = &relay{ln: l, target: "127.0.0.1:" + strconv.Itoa(port)}
 		go relays[name].serve()
@@ -195,6 +224,11 @@ func main() {
 		link(rport("B"), "xhttp", "bbbb2222", url.PathEscape("🇩🇪 Германия, Франкфурт-на-Майне (B) — XHTTP через CDN [резерв для мобильных сетей]"), false),
 		link(rport("C"), "tcp", "cccc3333", url.PathEscape("Запасной сервер (C) для обхода белых списков, страна не указана 🚀"), true),
 	}, "\n")
+	if relays["D"] != nil {
+		// Self-signed certificate with verification off in the link: Xray refuses it, the
+		// parser gives the server to sing-box (Server.core = "singbox").
+		sub += "\nanytls://" + uuid + "@127.0.0.1:" + strconv.Itoa(rport("D")) + "?sni=localhost&insecure=1#" + url.PathEscape("🇫🇮 Финляндия (D) | AnyTLS через sing-box")
+	}
 	subLn, _ := net.Listen("tcp", "127.0.0.1:0")
 	go http.Serve(subLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("profile-title", "base64:"+base64.StdEncoding.EncodeToString([]byte("Лаборатория")))
@@ -209,7 +243,7 @@ func main() {
 		if s := r.URL.Query().Get("srv"); s != "" {
 			return strings.Split(s, ",")
 		}
-		return []string{"A", "B", "C"}
+		return []string{"A", "B", "C", "D"}
 	}
 	mux.HandleFunc("/freeze", func(w http.ResponseWriter, r *http.Request) {
 		for _, n := range pick(r) {

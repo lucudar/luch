@@ -1,6 +1,7 @@
 package elevate
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +83,16 @@ func TestExitErrors(t *testing.T) {
 }
 
 func TestInstanceLockAndNotify(t *testing.T) {
+	// On Windows the id goes into the object's SDDL, so it must be a real SID (main.go passes
+	// UserSID()); elsewhere it only names the lock file.
 	sid := "test-" + strings.ReplaceAll(t.Name(), "/", "-")
+	if runtime.GOOS == "windows" {
+		s, err := UserSID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid = s
+	}
 	a, ok, err := Acquire(sid)
 	if err != nil || !ok {
 		t.Fatalf("first acquire: %v %v", ok, err)

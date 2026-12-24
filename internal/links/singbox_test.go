@@ -32,7 +32,6 @@ func singFixtures() map[string]string {
 		"TUIC JSON":         `{"type":"tuic","server":"example.test","server_port":443,"uuid":"` + uuid + `","password":"password","tls":{"enabled":true,"alpn":["h3"]}}`,
 		"AnyTLS JSON":       `{"type":"anytls","server":"example.test","server_port":443,"password":"password","idle_session_timeout":"45s","min_idle_session":2,"tls":{"enabled":true,"server_name":"edge.test"}}`,
 		"SS legacy JSON":    `{"type":"shadowsocks","server":"example.test","server_port":8388,"method":"aes-128-cfb","password":"password"}`,
-		"Naive JSON":        `{"type":"naive","server":"example.test","server_port":443,"username":"user","password":"password","tls":{"enabled":true,"server_name":"edge.test"}}`,
 	}
 }
 

@@ -67,6 +67,15 @@ func TestRestartAsAdmin(t *testing.T) {
 	if a.IsAdmin() {
 		t.Fatal("IsAdmin")
 	}
+	// Switching to proxy mode in settings drops the stale question from the home screen.
+	s = a.GetSettings()
+	s.Mode = "proxy"
+	if err := a.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.GetStatus(); st.NeedAdmin {
+		t.Fatalf("needAdmin still set after switching to proxy: %+v", st)
+	}
 }
 
 // ApplySettings failing (UAC refused for the scheduled task) keeps the old settings.

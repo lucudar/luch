@@ -64,7 +64,6 @@ func TestSingOtherCommonFormsAndAuthorityRanges(t *testing.T) {
 		"ss://aes-128-cfb:password@example.test:8388",
 		"ss://" + b64("aes-256-ctr:password") + "@example.test:8388",
 		"proxies:\n- {type: ss, server: example.test, port: 8388, cipher: aes-192-gcm, password: password}",
-		"naive+https://user:password@example.test:443?sni=edge.test",
 		"hysteria://password@example.test:443,5000-5100?up=20&down=50",
 		"hy2://password@example.test:443,5000-5100?up=20&obfs=gecko&obfs-password=obfs-password",
 	} {

@@ -3,11 +3,12 @@ import type { Settings, Status } from './types';
 
 export type ActionId =
   | 'retry' | 'auto' | 'probe' | 'servers' | 'updateSub' | 'subs' | 'support'
-  | 'updateCore' | 'logs' | 'useProxy' | 'fragment' | 'disconnect';
+  | 'updateCore' | 'logs' | 'useProxy' | 'fragment' | 'disconnect' | 'restartAdmin';
 
 export interface Advice { title: string; hint: string; actions: { id: ActionId; label: string; primary?: boolean }[] }
 
-export function advise(st: Status, s: Settings | null, hasSupport: boolean): Advice {
+/** `admin`: does the app run with administrator rights (IsAdmin); undefined when unknown. */
+export function advise(st: Status, s: Settings | null, hasSupport: boolean, admin?: boolean): Advice {
   const extra = hasSupport ? [{ id: 'support' as const, label: 'Написать в поддержку' }] : [];
   switch (st.step) {
     case 'sub':
@@ -29,17 +30,33 @@ export function advise(st: Status, s: Settings | null, hasSupport: boolean): Adv
         actions: [{ id: 'retry', label: 'Подключиться снова', primary: true }, { id: 'updateCore', label: 'Обновить ядро' }, { id: 'logs', label: 'Открыть журнал' }],
       };
     case 'net':
-      return s?.mode === 'tun'
-        ? {
-            title: 'Windows не дала создать сетевой адаптер',
-            hint: 'Режиму TUN нужны права администратора. Подтвердите запрос Windows или подключитесь через системный прокси.',
-            actions: [{ id: 'useProxy', label: 'Подключиться через прокси', primary: true }, { id: 'retry', label: 'Подключиться снова' }, { id: 'logs', label: 'Открыть журнал' }],
-          }
-        : {
-            title: 'Не удалось включить системный прокси',
-            hint: 'Что-то мешает изменить прокси Windows. Попробуйте режим TUN.',
-            actions: [{ id: 'retry', label: 'Подключиться снова', primary: true }, { id: 'logs', label: 'Открыть журнал' }],
-          };
+      if (s?.mode !== 'tun') {
+        return {
+          title: 'Не удалось включить системный прокси',
+          hint: 'Что-то мешает изменить прокси Windows. Попробуйте режим TUN.',
+          actions: [{ id: 'retry', label: 'Подключиться снова', primary: true }, { id: 'logs', label: 'Открыть журнал' }],
+        };
+      }
+      if (admin === false) {
+        return {
+          title: 'Для TUN нужны права администратора',
+          hint: 'Луч перезапустится от имени администратора и сам подключится. Или подключитесь через системный прокси: он работает без прав.',
+          actions: [{ id: 'restartAdmin', label: 'Перезапустить от администратора', primary: true }, { id: 'useProxy', label: 'Подключиться через прокси' }],
+        };
+      }
+      if (admin === true) {
+        // Rights are there: asking to confirm the Windows prompt again would be wrong.
+        return {
+          title: 'Сетевой адаптер TUN не создался',
+          hint: 'Права администратора у Луча есть, значит мешает другое: чаще всего другая VPN-программа, антивирус или старый адаптер Wintun. Закройте другие VPN и подключитесь снова. Пока можно работать через прокси.',
+          actions: [{ id: 'retry', label: 'Подключиться снова', primary: true }, { id: 'useProxy', label: 'Подключиться через прокси' }, { id: 'logs', label: 'Открыть журнал' }],
+        };
+      }
+      return {
+        title: 'Режим TUN не включился',
+        hint: 'Причина в тексте выше и в журнале. Пока можно подключиться через системный прокси: он работает без прав администратора.',
+        actions: [{ id: 'useProxy', label: 'Подключиться через прокси', primary: true }, { id: 'retry', label: 'Подключиться снова' }, { id: 'logs', label: 'Открыть журнал' }],
+      };
     case 'check':
       return {
         title: 'Сервер отвечает, но трафик не идёт',

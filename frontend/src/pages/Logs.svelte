@@ -26,6 +26,9 @@
   }
 </script>
 
+<div class="page logs-page">
+<div class="wrap">
+<header class="page-head"><h1>Журнал</h1></header>
 <div class="tools">
   <Segmented size="sm" value={level} label="Уровень" onchange={(v) => (level = v)}
     options={[{ value: 'all', label: 'Все' }, { value: 'warn', label: 'Предупреждения' }, { value: 'error', label: 'Ошибки' }]} />
@@ -47,8 +50,12 @@
   {/each}
 </div>
 <p class="foot"><Icon name="lock" size={13} />Ссылки подписок, ключи и UUID в журнал и диагностику не попадают</p>
+</div>
+</div>
 
 <style>
+  .logs-page { display: flex; flex-direction: column; overflow: hidden; }
+  .logs-page .wrap { width: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .tools { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
   .tools input { height: 30px; max-width: 200px; border-radius: var(--r-pill); }
   .sp { flex: 1; }
