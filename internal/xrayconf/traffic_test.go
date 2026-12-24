@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func TestLocalTransportTraffic(t *testing.T) {
 	pub := base64.RawURLEncoding.EncodeToString(private.PublicKey().Bytes())
 	priv := base64.RawURLEncoding.EncodeToString(private.Bytes())
 	const id = "11111111-1111-4111-8111-111111111111"
-	for _, transport := range []string{"reality", "xhttp", "ws-tls", "hysteria2"} {
+	for _, transport := range []string{"reality", "xhttp", "ws-tls", "hysteria2", "hysteria2-security", "hysteria2-fp", "hysteria2-fm", "hysteria2-provider"} {
 		t.Run(transport, func(t *testing.T) {
 			port := freePort(t)
 			tlsSettings := map[string]any{"certificates": []any{map[string]any{"certificateFile": certPath, "keyFile": keyPath}}}
@@ -82,13 +83,31 @@ func TestLocalTransportTraffic(t *testing.T) {
 				stream["network"] = "ws"
 				stream["wsSettings"] = map[string]any{"path": "/local-ws"}
 				link = "vless://" + id + "@127.0.0.1:" + strconv.Itoa(port) + "?security=tls&type=ws&sni=localhost&path=%2Flocal-ws#LocalWS"
-			case "hysteria2":
+			case "hysteria2", "hysteria2-security", "hysteria2-fp", "hysteria2-fm", "hysteria2-provider":
 				protocol = "hysteria"
 				serverSettings = map[string]any{"version": 2, "users": []any{map[string]any{"auth": "local-test-password"}}}
 				stream["network"] = "hysteria"
 				stream["hysteriaSettings"] = map[string]any{"version": 2}
 				tlsSettings["alpn"] = []string{"h3"}
-				link = "hy2://local-test-password@127.0.0.1:" + strconv.Itoa(port) + "?sni=localhost#LocalHY2"
+				q := url.Values{"sni": {"localhost"}}
+				if strings.HasSuffix(transport, "-security") || strings.HasSuffix(transport, "-provider") {
+					q.Set("security", "tls")
+				}
+				if strings.HasSuffix(transport, "-fp") || strings.HasSuffix(transport, "-provider") {
+					q.Set("fp", "chrome")
+				}
+				if strings.HasSuffix(transport, "-fm") || strings.HasSuffix(transport, "-provider") {
+					salamander := map[string]any{"type": "salamander", "settings": map[string]any{"password": "own-local-mask-password"}}
+					stream["finalmask"] = map[string]any{"udp": []any{salamander}}
+					fm, _ := json.Marshal(map[string]any{"udp": []any{
+						salamander,
+						map[string]any{"type": "udphop", "settings": map[string]any{"mode": "intervalRemote", "interval": 5, "remotePorts": strconv.Itoa(port)}},
+					}})
+					q.Set("fm", string(fm))
+					q.Set("obfs", "salamander")
+					q.Set("obfs-password", "own-local-mask-password")
+				}
+				link = "hy2://local-test-password@127.0.0.1:" + strconv.Itoa(port) + "/?" + q.Encode() + "#LocalHY2"
 			}
 			config := map[string]any{
 				"log":      map[string]any{"loglevel": "warning"},

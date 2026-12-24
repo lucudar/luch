@@ -23,15 +23,42 @@ func hy2URI(raw string) model.Server {
 	if err != nil {
 		return rejected("hysteria2", "Некорректные параметры Hysteria2", raw)
 	}
+	for key, values := range q {
+		if len(values) != 1 {
+			return rejected("hysteria2", parameterReason(key, "параметр задан несколько раз"), raw)
+		}
+	}
+	bbr, ok := expandHY2FinalMask(q)
+	if !ok {
+		return rejected("hysteria2", parameterReason("fm", "параметры Hysteria2 некорректны, конфликтуют или не поддерживаются"), raw)
+	}
+	// A sing-box-specific extension may delegate below. Pass the validated
+	// expanded fields, never the unsupported raw fm extension.
+	u.RawQuery = q.Encode()
+	raw = u.String()
 	allowed := map[string]bool{}
-	for _, key := range []string{"sni", "peer", "serverName", "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify", "alpn", "pinSHA256", "pin-sha256", "obfs", "obfs-password", "mport", "ports", "hopInterval", "hop-interval", "remarks", "up", "down", "upmbps", "downmbps", "up_mbps", "down_mbps"} {
+	for _, key := range []string{"security", "fp", "sni", "peer", "serverName", "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify", "alpn", "pinSHA256", "pin-sha256", "obfs", "obfs-password", "mport", "ports", "hopInterval", "hop-interval", "remarks", "up", "down", "upmbps", "downmbps", "up_mbps", "down_mbps"} {
 		allowed[key] = true
 	}
+	known := map[string]bool{}
+	for key := range allowed {
+		known[key] = true
+	}
+	for _, key := range []string{"bbr_profile", "protocol", "auth", "auth-str", "obfsParam"} {
+		known[key] = true
+	}
+	notes, badKey := hysteriaMetadata(q, known)
+	if badKey != "" {
+		return rejected("hysteria2", parameterReason(badKey, "расширение транспорта или проверки сервера не поддерживается"), raw)
+	}
+	u.RawQuery = q.Encode()
+	raw = u.String()
 	for key := range q {
 		if !allowed[key] || key == "obfs" && q.Get(key) != "" && q.Get(key) != "salamander" {
 			s := singURI(raw)
+			s.Notes = append(s.Notes, notes...)
 			if first(q.Get("pinSHA256"), q.Get("pin-sha256")) != "" {
-				s.Unsupported = "Полный pin сертификата с параметрами sing-box не поддерживается"
+				s.Unsupported = parameterReason("pinSHA256", "полный pin сертификата с параметрами sing-box не поддерживается")
 			}
 			return s
 		}
@@ -41,8 +68,15 @@ func hy2URI(raw string) model.Server {
 		p = 443
 	}
 	s := model.Server{Core: "xray", Protocol: "hysteria2", Transport: "hysteria", Security: "tls", Address: u.Hostname(), Port: p, Name: u.Fragment}
-	fail := func() {
+	s.Notes = notes
+	fail := func(keys ...string) {
 		s.Unsupported = "Некорректные или неподдерживаемые параметры Hysteria2"
+		if len(keys) > 0 {
+			s.Unsupported = parameterReason(keys[0], "некорректное или неподдерживаемое значение Hysteria2")
+		}
+	}
+	if v := q.Get("security"); v != "" && v != "tls" {
+		fail("security")
 	}
 	auth := ""
 	if u.User != nil {
@@ -55,11 +89,15 @@ func hy2URI(raw string) model.Server {
 		fail()
 	}
 	tls := object{"serverName": first(q.Get("sni"), q.Get("peer"), q.Get("serverName"), s.Address), "alpn": []string{"h3"}}
+	if v := q.Get("fp"); v != "" {
+		tls["fingerprint"] = v
+		s.Notes = append(s.Notes, hyQUICFingerprintNote)
+	}
 	for _, key := range []string{"insecure", "allowInsecure", "allow_insecure", "skip-cert-verify"} {
 		if v := q.Get(key); v != "" {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
-				fail()
+				fail(key)
 			} else if b {
 				tls["allowInsecure"] = true
 				s.Security = "tls-insecure"
@@ -77,25 +115,25 @@ func hy2URI(raw string) model.Server {
 			s.Security = "tls-pin"
 			s.Notes = append(s.Notes, "Сертификат проверяется по pin из ссылки вместо обычной проверки цепочки и имени TLS")
 		} else {
-			fail()
+			fail("pinSHA256")
 		}
 	}
 	stream := object{"network": "hysteria", "security": "tls", "tlsSettings": tls, "hysteriaSettings": object{"version": 2, "auth": auth}}
 	var masks []any
 	if method := q.Get("obfs"); method != "" {
 		if method != "salamander" || q.Get("obfs-password") == "" {
-			fail()
+			fail("obfs")
 		} else {
 			masks = append(masks, object{"type": "salamander", "settings": object{"password": q.Get("obfs-password")}})
 		}
 	} else if q.Get("obfs-password") != "" {
-		fail()
+		fail("obfs-password")
 	}
 	if q.Get("mport") != "" && q.Get("ports") != "" && q.Get("mport") != q.Get("ports") {
-		fail()
+		fail("mport")
 	}
 	if q.Get("hopInterval") != "" && q.Get("hop-interval") != "" && q.Get("hopInterval") != q.Get("hop-interval") {
-		fail()
+		fail("hopInterval")
 	}
 	if v := first(q.Get("mport"), q.Get("ports")); v != "" {
 		if ports, ok := hoppingPorts(v); ok {
@@ -104,10 +142,10 @@ func hy2URI(raw string) model.Server {
 				if _, err := strconv.Atoi(v); err == nil {
 					v += "s"
 				}
-				if d, err := time.ParseDuration(v); err == nil && d >= time.Second && d%time.Second == 0 && d/time.Second <= 86400 {
+				if d, err := time.ParseDuration(v); err == nil && d >= 5*time.Second && d%time.Second == 0 && d/time.Second <= 86400 {
 					interval = int(d / time.Second)
 				} else {
-					fail()
+					s.Unsupported = parameterReason("hopInterval", "Xray Hysteria2 требует целое число секунд от 5 до 86400")
 				}
 			}
 			var ranges []string
@@ -121,10 +159,10 @@ func hy2URI(raw string) model.Server {
 			}
 			masks = append(masks, object{"type": "udphop", "settings": object{"mode": "intervalRemote", "interval": interval, "remotePorts": strings.Join(ranges, ",")}})
 		} else {
-			fail()
+			fail("mport")
 		}
 	} else if q.Get("hopInterval") != "" || q.Get("hop-interval") != "" {
-		fail()
+		fail("hopInterval")
 	}
 	for _, values := range q {
 		if len(values) != 1 {
@@ -136,13 +174,16 @@ func hy2URI(raw string) model.Server {
 		finalmask["udp"] = masks
 	}
 	quic := object{}
+	if bbr {
+		quic["congestion"] = "bbr"
+	}
 	for _, direction := range []string{"up", "down"} {
 		value := first(q.Get(direction), q.Get(direction+"mbps"), q.Get(direction+"_mbps"))
 		if value != "" {
 			value = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(value, "Mbps"), "mbps"))
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 0 || n > 1000000 {
-				fail()
+				fail(direction)
 			} else if n > 0 {
 				quic["congestion"] = "brutal"
 				if direction == "up" {

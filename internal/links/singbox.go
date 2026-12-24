@@ -40,8 +40,11 @@ func singURI(raw string) model.Server {
 	}
 	s := model.Server{Core: "singbox", Protocol: kind, Name: u.Fragment, Address: u.Hostname(), Port: p}
 	o := object{"type": kind, "server": s.Address, "server_port": p}
-	fail := func() {
+	fail := func(keys ...string) {
 		s.Unsupported = "Некорректные или неподдерживаемые параметры ссылки sing-box"
+		if len(keys) > 0 {
+			s.Unsupported = parameterReason(keys[0], "некорректное или неподдерживаемое значение sing-box")
+		}
 	}
 	allowed := map[string]bool{}
 	allow := func(keys ...string) {
@@ -55,7 +58,7 @@ func singURI(raw string) model.Server {
 		if v := q.Get(k); v != "" {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
-				fail()
+				fail(k)
 			} else if b {
 				tls["insecure"] = true
 			}
@@ -67,9 +70,9 @@ func singURI(raw string) model.Server {
 	if v := first(q.Get("pinSHA256"), q.Get("pin-sha256")); v != "" {
 		if pin, ok := certificatePin(v); ok {
 			_ = pin
-			s.Unsupported = "Полный pin сертификата не поддерживается этой версией sing-box"
+			s.Unsupported = parameterReason("pinSHA256", "полный pin сертификата не поддерживается этой версией sing-box")
 		} else {
-			fail()
+			fail("pinSHA256")
 		}
 	}
 	o["tls"] = tls
@@ -121,9 +124,19 @@ func singURI(raw string) model.Server {
 	switch kind {
 	case "hysteria", "hysteria2":
 		s.Transport = "quic"
+		allow("security", "fp")
+		if v := q.Get("security"); v != "" && v != "tls" {
+			fail("security")
+		}
+		if v := q.Get("fp"); v != "" {
+			// QUIC does not use the TCP uTLS fingerprint. Preserve the
+			// provider's metadata, explicitly disabled, and disclose that.
+			tls["utls"] = object{"enabled": false, "fingerprint": v}
+			s.Notes = append(s.Notes, hyQUICFingerprintNote)
+		}
 		allow("auth", "auth-str", "obfs", "obfs-password", "obfsParam", "mport", "ports", "hopInterval", "hop-interval", "up", "down", "upmbps", "downmbps", "up_mbps", "down_mbps", "protocol", "bbr_profile")
 		if v := q.Get("protocol"); v != "" && v != "udp" {
-			fail()
+			fail("protocol")
 		}
 		if kind == "hysteria" {
 			if v := q.Get("auth"); v != "" {
@@ -133,32 +146,32 @@ func singURI(raw string) model.Server {
 			o["auth_str"] = auth
 			if v := first(q.Get("obfsParam"), q.Get("obfs-password")); v != "" {
 				if method := q.Get("obfs"); method != "" && method != "xplus" {
-					fail()
+					fail("obfs")
 				}
 				o["obfs"] = v
 			} else if v := q.Get("obfs"); v != "" {
 				// URI obfs=xplus requires the password separately; arbitrary
 				// obfs strings are ambiguous and are not silently reinterpreted.
-				fail()
+				fail("obfs")
 			}
 		} else {
 			o["password"] = auth
 			if method := q.Get("obfs"); method != "" {
 				if (method != "salamander" && method != "gecko") || q.Get("obfs-password") == "" {
-					fail()
+					fail("obfs")
 				} else {
 					o["obfs"] = object{"type": method, "password": q.Get("obfs-password")}
 				}
 			} else if q.Get("obfs-password") != "" || q.Get("obfsParam") != "" {
-				fail()
+				fail("obfs-password")
 			}
 			if q.Get("auth") != "" || q.Get("auth-str") != "" {
-				fail()
+				fail("auth")
 			}
 		}
 		if v := q.Get("bbr_profile"); v != "" {
 			if kind != "hysteria2" || v != "conservative" && v != "standard" && v != "aggressive" {
-				fail()
+				fail("bbr_profile")
 			} else {
 				o["bbr_profile"] = v
 			}
@@ -180,21 +193,21 @@ func singURI(raw string) model.Server {
 			s.Notes = append(s.Notes, "Hysteria 1: если скорость не задана в настройках, запасные 20 Мбит/с вверх и 50 Мбит/с вниз для отсутствующих значений подписки")
 		}
 		if q.Get("mport") != "" && q.Get("ports") != "" && q.Get("mport") != q.Get("ports") {
-			fail()
+			fail("mport")
 		}
 		if q.Get("hopInterval") != "" && q.Get("hop-interval") != "" && q.Get("hopInterval") != q.Get("hop-interval") {
-			fail()
+			fail("hopInterval")
 		}
 		if v := first(q.Get("mport"), q.Get("ports")); v != "" {
 			if ports, ok := hoppingPorts(v); ok {
 				delete(o, "server_port")
 				o["server_ports"] = ports
 			} else {
-				fail()
+				fail("mport")
 			}
 		}
 		if first(q.Get("mport"), q.Get("ports")) == "" && first(q.Get("hopInterval"), q.Get("hop-interval")) != "" {
-			fail()
+			fail("hopInterval")
 		}
 		duration("hopInterval", "hop_interval", false)
 		duration("hop-interval", "hop_interval", false)
@@ -287,8 +300,21 @@ func singURI(raw string) model.Server {
 		fail()
 	}
 	for key, values := range q {
-		if !allowed[key] || len(values) != 1 {
+		if len(values) != 1 {
 			fail()
+			if kind == "hysteria" || kind == "hysteria2" {
+				s.Unsupported = parameterReason(key, "параметр задан несколько раз")
+			}
+		}
+		if !allowed[key] && kind != "hysteria" && kind != "hysteria2" {
+			fail()
+		}
+	}
+	if kind == "hysteria" || kind == "hysteria2" {
+		notes, badKey := hysteriaMetadata(q, allowed)
+		s.Notes = append(s.Notes, notes...)
+		if badKey != "" {
+			s.Unsupported = parameterReason(badKey, "расширение транспорта или проверки сервера не поддерживается")
 		}
 	}
 	if !endpoint(s.Address, s.Port) || u.Path != "" && u.Path != "/" {

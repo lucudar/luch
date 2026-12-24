@@ -22,7 +22,9 @@ Implementation is independent; no GPL application/core source is copied or linke
   (`obfs=xplus&obfsParam=password`), hopping, TLS, up/down bandwidth; Clash
   `auth-str` is plaintext, `auth` is base64 bytes and remains base64.
   Native JSON `type:hysteria` is sing-box HY1; Xray `protocol:hysteria` is HY2
-  only when its settings explicitly have `version:2`.
+  only when its settings explicitly have `version:2`. A simple independent
+  Xray-shaped HY1 (`version:1` in both settings and hysteriaSettings) is adapted
+  to trial sing-box; dependent/extended/pinned HY1 peers stay Unsupported.
 - **`hy2://` / `hysteria2://` is HY2**. Basic links and compatible Salamander
   obfs, UDP port hopping, provider bandwidth hints, ALPN and full-certificate pins select Xray.
   Sing-box-specific variants (e.g. Gecko or `bbr_profile`) select sing-box. Native sing-box JSON remains sing-box even for HY2.
@@ -50,6 +52,36 @@ Hopping supports query `mport`/`ports` and Hysteria authority port lists/ranges
 `hop-interval`. Duplicate/ambiguous specifications are rejected.
 Sing-box ranges normalize to `["443:443","5000:5100"]`; Xray uses its validated
 `streamSettings.finalmask.udp` Salamander then `udphop` masks.
+Xray requires whole-second hopping intervals of at least five seconds; shorter
+intervals remain Unsupported, not silently changed or moved to another core.
+
+### Provider extensions (0.3.2)
+
+Synthetic regression forms are based on these public emitter revisions:
+
+- [3x-ui hysteriaLinkParams/genHysteriaLink](https://github.com/MHSanaei/3x-ui/blob/10b8dc2800e1d4260ff88a77a94007b17246a24c/internal/sub/service.go#L1747-L1882):
+  explicit `security=tls` is accepted for HY1/HY2. Other security modes remain
+  unsupported. `fp` is preserved but a visible note says TCP TLS fingerprint
+  selection does not apply to Hysteria QUIC; no fingerprint parity is promised.
+- [Remnawave buildHysteria2Link](https://github.com/remnawave/backend/blob/6853666801d6d1925b6aec55824106100485777a/src/modules/subscription-template/generators/xray.generator.service.ts#L174-L212):
+  `fm` JSON translates a narrow validated subset: Salamander, intervalRemote
+  UDP hopping, BBR/Brutal bandwidth. Duplicate standard obfs fields must agree;
+  unknown masks/options, conflicting fields or changed mask order stay Unsupported.
+- [3x-ui native genHy](https://github.com/MHSanaei/3x-ui/blob/10b8dc2800e1d4260ff88a77a94007b17246a24c/internal/sub/json_service.go#L1164-L1200):
+  standalone simple HY1 JSON is extracted without importing DNS, routes or listeners.
+
+Unknown presentation metadata is ignored with a visible note naming the key,
+never its value. Security/transport-sensitive names/prefixes (including unknown
+obfuscation, certificate verification, endpoint, protocol and bandwidth options)
+remain Unsupported. Arbitrary unknown future semantics cannot be inferred.
+Reasons use `Параметр <key>: <fixed reason>`; only ASCII
+`[A-Za-z][A-Za-z0-9_-]{0,31}` keys are reflected, otherwise `неизвестный`.
+ECH/VCN and unrepresentable extensions are not silently dropped.
+
+Older failed URI imports did not retain unknown query parameters: a saved
+sing-box outbound alone cannot prove that a pin/mask was not lost. Refresh the
+source subscription (or re-import an offline link) with the new parser rather
+than blindly clearing the historical generic Unsupported reason.
 
 ## Outbound seam and security
 

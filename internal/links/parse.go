@@ -49,6 +49,7 @@ func Parse(text string) ([]model.Server, error) {
 		return nil, errors.New("Слишком много серверов в подписке")
 	}
 	for i := range items {
+		items[i] = nativeHY1(items[i])
 		if items[i].Core == "" && len(items[i].Outbound) > 0 {
 			items[i].Core = "xray"
 		}

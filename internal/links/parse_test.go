@@ -292,7 +292,7 @@ func TestLegacyJSONAndClashVariants(t *testing.T) {
 
 func TestUnsupportedSemanticOptions(t *testing.T) {
 	for _, input := range []string{
-		"hy2://password@example.test:443?unknown=sensitive-token",
+		"hy2://password@example.test:443?obfs-unknown=sensitive-token",
 		"ss://aes-128-gcm:password@example.test:8388?unknown=sensitive-token",
 	} {
 		s := one(t, input)

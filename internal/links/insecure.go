@@ -2,6 +2,7 @@ package links
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -95,7 +96,13 @@ func insecureFallback(s model.Server) model.Server {
 		}
 		o["password"] = h["auth"]
 		if tls["utls"] != nil {
-			return reject()
+			// Xray's Hysteria dialer uses Go TLS, not its TCP uTLS
+			// fingerprint. Keep that inert metadata on the adapter without
+			// accidentally enabling uTLS for QUIC.
+			mapping(tls["utls"])["enabled"] = false
+			if !slices.Contains(s.Notes, hyQUICFingerprintNote) {
+				s.Notes = append(s.Notes, hyQUICFingerprintNote)
+			}
 		}
 		if fm := mapping(st["finalmask"]); len(fm) > 0 {
 			if extraKeys(fm, "udp", "quicParams") {
