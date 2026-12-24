@@ -2,6 +2,7 @@ package links
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"regexp"
@@ -99,6 +100,70 @@ func normalizeHysteriaParams(q url.Values, hy2 bool) (notes []string, badKey str
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	// Resolve aliases before discarding no-op controls. Never choose one SNI
+	// or hopping interval silently when the provider supplied two values.
+	sni, interval := "", ""
+	intervalKeys := []string{}
+	sniKeys := []string{}
+	disableMask := false
+	for _, key := range keys {
+		values := q[key]
+		for _, value := range values {
+			if value == "" {
+				continue
+			}
+			if len(values) != 1 {
+				return notes, key
+			}
+			switch hysteriaKey(key) {
+			case "sni", "peer", "servername":
+				if sni != "" && !strings.EqualFold(sni, value) {
+					return notes, key
+				}
+				if sni == "" {
+					sni = value
+				}
+				sniKeys = append(sniKeys, key)
+			case "hopinterval", "mporthopint":
+				normalized := value
+				if _, err := strconv.Atoi(normalized); err == nil {
+					normalized += "s"
+				}
+				d, err := time.ParseDuration(normalized)
+				if (q.Get("mport") != "" || q.Get("ports") != "") && (err != nil || d < 5*time.Second) {
+					return notes, key
+				}
+				if err == nil {
+					normalized = d.String()
+				}
+				if interval != "" && interval != normalized {
+					return notes, key
+				}
+				interval = normalized
+				intervalKeys = append(intervalKeys, key)
+			}
+		}
+	}
+	for _, key := range sniKeys {
+		q.Del(key)
+	}
+	if sni != "" {
+		q.Set("sni", sni)
+	}
+	for _, key := range intervalKeys {
+		q.Del(key)
+		if q.Get("mport") == "" && q.Get("ports") == "" && q.Get("fm") == "" {
+			notes = append(notes, parameterReason(key, "настройка производительности не применяется к подключению"))
+		}
+	}
+	if interval != "" && (q.Get("mport") != "" || q.Get("ports") != "" || q.Get("fm") != "") {
+		q.Set("hopInterval", interval)
+	}
+	keys = keys[:0]
+	for key := range q {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
 	for _, key := range keys {
 		values := q[key]
 		// Empty unknown controls cannot change transport or trust. Leave fm
@@ -131,16 +196,46 @@ func normalizeHysteriaParams(q url.Values, hy2 bool) (notes []string, badKey str
 			ignore = true
 		case "obfs":
 			ignore = value == "none"
+			disableMask = ignore
 		case "udp":
 			if value != "1" && value != "true" {
 				return notes, key
 			}
 			ignore = true
 		case "fastopen":
-			if value != "0" && value != "1" {
+			if value != "0" && value != "1" && value != "true" && value != "false" {
 				return notes, key
 			}
 			ignore = true
+		case "headertype", "quicsecurity":
+			if value != "none" {
+				return notes, key
+			}
+			ignore = true
+		case "network":
+			if value != "udp" && value != "tcp" {
+				return notes, key
+			}
+			ignore = true
+		case "enabletls":
+			if value != "true" {
+				return notes, key
+			}
+			ignore = true
+		case "disablesni", "mux":
+			if value != "0" && value != "false" {
+				return notes, key
+			}
+			ignore = true
+		case "mode":
+			if value != "auto" {
+				return notes, key
+			}
+			ignore = true
+		case "fp":
+			if decoded, err := hex.DecodeString(value); err == nil && len(decoded) == 32 {
+				return notes, key
+			}
 		case "congestioncontrol":
 			if value != "bbr" {
 				return notes, key
@@ -164,6 +259,10 @@ func normalizeHysteriaParams(q url.Values, hy2 bool) (notes []string, badKey str
 				notes = append(notes, parameterReason(key, "настройка производительности не применяется к подключению"))
 			}
 		}
+	}
+	if disableMask {
+		q.Del("obfs-password")
+		q.Del("obfsParam")
 	}
 	canonical := ""
 	for _, key := range []string{"pinSHA256", "pin-sha256", "pcs"} {
@@ -210,7 +309,7 @@ func hysteriaMetadata(q url.Values, known map[string]bool) (notes []string, badK
 		if lower == "ca" || lower == "pcs" || lower == "minpacketsize" || lower == "maxpacketsize" {
 			return notes, key
 		}
-		for _, sensitive := range []string{"tls", "cert", "pin", "verify", "verification", "sni", "obfs"} {
+		for _, sensitive := range []string{"tls", "cert", "pin", "verify", "verification", "sni", "obfs", "fingerprint", "sha256", "spki", "publickey", "security", "hash"} {
 			if strings.Contains(lower, sensitive) {
 				return notes, key
 			}

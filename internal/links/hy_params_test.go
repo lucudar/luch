@@ -161,7 +161,7 @@ func TestHysteriaClashTypedParameters(t *testing.T) {
 		}{
 			{"udp", true, false}, {"udp", false, true}, {"udp", 1, false}, {"udp", 0, true},
 			{"ech", true, true}, {"ech", map[string]any{"enabled": true}, true},
-			{"keepalive", 30, false}, {"disable_sni", false, true},
+			{"keepalive", 30, false}, {"disable_sni", false, false},
 		} {
 			p := map[string]any{"type": kind, "server": "example.test", "port": 443, "password": "password", tc.field: tc.value}
 			b, _ := json.Marshal(map[string]any{"proxies": []any{p}})

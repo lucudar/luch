@@ -379,6 +379,7 @@ func hoppingPorts(v string) ([]string, bool) {
 // specific differences in auth, pin semantics and unsafe TLS defaults.
 func singClash(p object) model.Server {
 	kind := strings.ToLower(str(p["type"]))
+	isHysteria := kind == "hysteria" || kind == "hy" || kind == "hysteria2" || kind == "hy2"
 	q := url.Values{}
 	keys := map[string]string{
 		"sni": "sni", "servername": "sni", "skip-cert-verify": "insecure",
@@ -394,6 +395,7 @@ func singClash(p object) model.Server {
 	}
 	unsupported := false
 	badField := ""
+	conflictField := ""
 	paramValue := func(key string, value any) string {
 		if b, ok := value.(bool); ok {
 			return strconv.FormatBool(b)
@@ -413,6 +415,15 @@ func singClash(p object) model.Server {
 	sort.Strings(fields)
 	for _, k := range fields {
 		v := p[k]
+		// Preserve distinct SNI aliases for the shared validator, including
+		// typed scalar values; str(bool) would silently erase them.
+		if isHysteria {
+			switch hysteriaKey(k) {
+			case "sni", "peer", "servername":
+				q.Set(k, paramValue(k, v))
+				continue
+			}
+		}
 		switch k {
 		case "name", "type", "server", "port", "uuid", "password", "username", "udp", "tfo", "tls":
 			if (kind == "hysteria" || kind == "hy" || kind == "hysteria2" || kind == "hy2") && k == "udp" {
@@ -441,8 +452,13 @@ func singClash(p object) model.Server {
 				}
 				if previous := q.Get(to); previous != "" && previous != value {
 					unsupported = true
+					if isHysteria {
+						conflictField = k
+					}
 				}
-				q.Set(to, value)
+				if !isHysteria || value != "" || q.Get(to) == "" {
+					q.Set(to, value)
+				}
 			} else if kind == "hysteria" || kind == "hy" || kind == "hysteria2" || kind == "hy2" {
 				q.Set(k, paramValue(k, v))
 			} else {
@@ -450,7 +466,7 @@ func singClash(p object) model.Server {
 			}
 		}
 	}
-	if p["servername"] != nil || p["sni"] != nil {
+	if !isHysteria && (p["servername"] != nil || p["sni"] != nil) {
 		q.Set("sni", first(str(p["servername"]), str(p["sni"])))
 	}
 	auth := url.User(str(p["password"]))
@@ -495,6 +511,9 @@ func singClash(p object) model.Server {
 	s.Name = str(p["name"])
 	if unsupported {
 		s.Unsupported = "Расширенные или неподдерживаемые параметры Clash sing-box"
+	}
+	if conflictField != "" {
+		s.Unsupported = parameterReason(conflictField, "конфликтующие значения параметра")
 	}
 	if badField != "" {
 		s.Unsupported = parameterReason(badField, "ожидается скалярное значение параметра")
