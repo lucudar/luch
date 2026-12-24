@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria window"
 
 permissions:
   contents: read
@@ -103,6 +103,12 @@ jobs:
         timeout-minutes: 9
         continue-on-error: true
         run: ./wincheck.exe -step tun-singbox -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
+
+      - name: Hysteria 2 (panel-shaped link, proxy and TUN)
+        if: always() && contains(github.event.inputs.steps, 'hysteria')
+        timeout-minutes: 6
+        continue-on-error: true
+        run: ./wincheck.exe -step hysteria -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')

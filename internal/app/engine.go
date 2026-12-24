@@ -273,6 +273,14 @@ func (a *App) Connect(serverID string) error {
 	if !geoOK {
 		go a.fetchGeo(c)
 	}
+	if ids := a.hyRetryAfterConnect(); len(ids) > 0 {
+		// Once per launch: the subscription host may answer only through the VPN.
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.reviveHy(ids, "через VPN")
+		}()
+	}
 	return nil
 }
 
@@ -680,7 +688,7 @@ func (a *App) fetchGeoOnce(c *connection) (bool, error) {
 		ready := c.geoReady
 		c.mu.Unlock()
 		if !ready {
-			a.restartSame(c, "Применяю профиль маршрутизации")
+			a.applyGeo(c)
 		}
 		return true, nil
 	}
@@ -711,9 +719,62 @@ func (a *App) fetchGeoOnce(c *connection) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	a.logf("geo", "базы маршрутизации скачаны, применяю профиль")
-	a.restartSame(c, "Применяю профиль маршрутизации")
+	a.logf("geo", "базы маршрутизации для профиля «%s» скачаны", nameOr(profile.Name, "встроенный"))
+	a.applyGeo(c)
 	return true, nil
+}
+
+// geoNotice is shown while downloaded databases wait for a pause in traffic.
+const geoNotice = "Геобазы загружены: применю, когда трафик на несколько секунд стихнет"
+
+// applyGeo restarts the core with the databases, but not in the middle of someone's
+// browsing: on a real PC the restart (new adapter, every connection reset) came one second
+// after "connected". It waits until traffic stays below quietBytes a second for GeoQuiet.
+// If the connection ends first, the next one starts with the databases anyway.
+func (a *App) applyGeo(c *connection) {
+	if a.opt.GeoQuiet > 0 {
+		a.setStatus(func(s *model.Status) { s.Notice = geoNotice })
+		if !a.waitQuiet(c, a.opt.GeoQuiet) {
+			return
+		}
+	}
+	t0 := time.Now()
+	if err := a.restartSame(c, "Применяю профиль маршрутизации"); err != nil {
+		a.logf("geo", "профиль с базами не применился: %v", err)
+		return
+	}
+	if a.isCurrent(c) {
+		a.logf("geo", "профиль маршрутизации с базами применён за %d мс", time.Since(t0).Milliseconds())
+	}
+}
+
+// quietBytes: up+down per second under which traffic counts as a pause.
+const quietBytes = 8 << 10
+
+// waitQuiet waits until up+down stays under quietBytes per second for d. false: the
+// connection ended.
+func (a *App) waitQuiet(c *connection, d time.Duration) bool {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	since := time.Now()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return false
+		case <-t.C:
+		}
+		if !a.isCurrent(c) {
+			return false
+		}
+		s := a.GetStatus()
+		if s.Up+s.Down >= quietBytes || s.State != model.StateOn {
+			since = time.Now()
+			continue
+		}
+		if time.Since(since) >= d {
+			return true
+		}
+	}
 }
 
 // tunnelClient sends HTTP through our own SOCKS inbound (with its password).
@@ -766,6 +827,7 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 	ks := a.st.Settings.KillSwitch
 	a.mu.Unlock()
 	a.step(model.StateSwitching, StepCore, why)
+	t0 := time.Now()
 	if ks {
 		a.block(c)
 	}
@@ -820,6 +882,7 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 	a.st.LastServerID = server.ID
 	a.saveLocked()
 	a.mu.Unlock()
+	a.logf("app", "снова подключено через %s (%s) за %d мс: %s", nameOr(server.Name, "сервер"), prober.Family(server), time.Since(t0).Milliseconds(), why)
 	go a.watch(c)
 	return nil
 }

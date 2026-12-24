@@ -28,6 +28,7 @@ import (
 	"luch/internal/model"
 	"luch/internal/prober"
 	"luch/internal/store"
+	"luch/internal/subs"
 	"luch/internal/sysproxy"
 	"luch/internal/tun"
 	"luch/internal/usage"
@@ -69,6 +70,9 @@ type Options struct {
 	// GeoRetry: pauses between attempts to download the routing databases while connected;
 	// the last one repeats until it works or the connection ends (default defaultGeoRetry).
 	GeoRetry []time.Duration
+	// GeoQuiet: downloaded databases are applied (core restart) only after traffic has
+	// been nearly still this long (default 8 s; negative = at once, tests).
+	GeoQuiet time.Duration
 	SysProxy SysProxy
 	// OpenElevated starts a session with admin rights for TUN mode (default tun.Open);
 	// tun.ErrNeedAdmin turns into Status.NeedAdmin.
@@ -100,10 +104,15 @@ type Options struct {
 
 // App is the Wails service.
 type App struct {
-	opt    Options
-	store  *store.Store
-	logs   *logRing
-	prober *prober.Prober
+	opt Options
+	// hyPending: subscriptions holding Hysteria servers the previous version could not
+	// parse, still to be downloaded again (hyrevive.go); hyRetried: the one retry after
+	// connecting was used.
+	hyPending map[string]bool
+	hyRetried bool
+	store     *store.Store
+	logs      *logRing
+	prober    *prober.Prober
 
 	mu      sync.Mutex
 	st      store.State
@@ -160,8 +169,9 @@ func New(o Options) (*App, error) {
 	if o.IsAdmin == nil {
 		o.IsAdmin = elevate.IsAdmin
 	}
-	if o.TunCheck == nil {
-		o.TunCheck = tunCheck
+	defaultTunCheck := o.TunCheck == nil
+	if o.GeoQuiet == 0 {
+		o.GeoQuiet = 8 * time.Second
 	}
 	if o.TunCheckTimeout == 0 {
 		o.TunCheckTimeout = 15 * time.Second
@@ -185,6 +195,11 @@ func New(o Options) (*App, error) {
 		}
 	}
 	a := &App{opt: o, store: st, logs: newLogRing(3000), redact: NewRedactor(nil)}
+	if defaultTunCheck {
+		a.opt.TunCheck = func(ctx context.Context, d time.Duration) error {
+			return tunCheck(ctx, d, func(l string) { a.logf("app", "%s", l) })
+		}
+	}
 	a.logs.redact = a.redact.Redact
 	a.logs.emit = func(line string) { a.opt.Emit(EventLog, line) }
 	a.prober = &prober.Prober{Core: o.Core, Opts: o.Probe, Logf: func(f string, args ...any) { a.logf("проба", f, args...) }}
@@ -248,7 +263,15 @@ func Startup(a *App) error {
 	}
 	withCountry(st.Servers) // 0.1.0 kept emoji flags in names and no Country
 	migrated := liftOldHy1Gate(st.Servers)
+	hySubs, hyManual := markLegacyHy(st.Servers)
+	if len(hySubs) > 0 || hyManual > 0 {
+		migrated++
+	}
 	a.mu.Lock()
+	a.hyPending = map[string]bool{}
+	for _, id := range hySubs {
+		a.hyPending[id] = true
+	}
 	if migrated > 0 {
 		a.st = st
 		a.saveLocked()
@@ -264,8 +287,11 @@ func Startup(a *App) error {
 	a.redact.SetKnown(st.Servers, st.Subscriptions, st.Profiles)
 	a.mu.Unlock()
 	a.logf("app", "%s %s, %s/%s, данные: %s", brand.Name, brand.Version, runtime.GOOS, runtime.GOARCH, a.store.Dir())
-	if migrated > 0 {
-		a.logf("app", "Hysteria 1 теперь пробная: включено сохранённых серверов: %d", migrated)
+	if n := migrated - btoi(len(hySubs) > 0 || hyManual > 0); n > 0 {
+		a.logf("app", "Hysteria 1 теперь пробная: включено сохранённых серверов: %d", n)
+	}
+	if hyManual > 0 {
+		a.logf("подписка", "серверы Hysteria, вставленные ссылкой, прошлая версия не разобрала (%d): добавьте ссылки заново", hyManual)
 	}
 	if err := a.opt.SysProxy.Recover(); err != nil {
 		a.logf("app", "восстановление системного прокси после сбоя: %v", err)
@@ -273,6 +299,14 @@ func Startup(a *App) error {
 	a.openUsage()
 	a.wg.Add(1)
 	go a.subscriptionUpdater()
+	if len(hySubs) > 0 {
+		a.logf("подписка", "серверы Hysteria из прошлой версии не разобраны: обновляю подписки (%d)", len(hySubs))
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.reviveHy(hySubs, "при запуске")
+		}()
+	}
 	if st.Settings.AutoConnect {
 		go func() {
 			if err := a.Connect(st.Settings.ServerID); err != nil {
@@ -426,6 +460,8 @@ func (a *App) fetchAndStore(sub model.Subscription) (model.Subscription, error) 
 	}
 	profiles = ready
 	a.mu.Lock()
+	remap := remapIDs(filterServers(a.st.Servers, func(s model.Server) bool { return s.SubID == got.ID || (sub.ID != "" && s.SubID == sub.ID) }), servers)
+	a.remapRefsLocked(remap)
 	replaced := false
 	for i := range a.st.Subscriptions {
 		if a.st.Subscriptions[i].ID == got.ID || (sub.ID != "" && a.st.Subscriptions[i].ID == sub.ID) {
@@ -442,9 +478,35 @@ func (a *App) fetchAndStore(sub model.Subscription) (model.Subscription, error) 
 	}
 	a.saveLocked()
 	a.mu.Unlock()
-	a.logf("подписка", "%s: %d серверов", nameOr(got.Name, "подписка"), len(servers))
+	a.logf("подписка", "%s: %d серверов; %s", nameOr(got.Name, "подписка"), len(servers), subs.Summary(servers))
 	a.emitSubs()
 	return got, nil
+}
+
+// remapRefsLocked moves favorites and the chosen/last server to the new IDs of the same
+// servers after a download (their ID is a digest of the parsed record). Must hold a.mu.
+func (a *App) remapRefsLocked(m map[string]string) {
+	if len(m) == 0 {
+		return
+	}
+	for i, id := range a.st.Settings.Favorites {
+		if n, ok := m[id]; ok {
+			a.st.Settings.Favorites[i] = n
+		}
+	}
+	if n, ok := m[a.st.Settings.ServerID]; ok {
+		a.st.Settings.ServerID = n
+	}
+	if n, ok := m[a.st.LastServerID]; ok {
+		a.st.LastServerID = n
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // RemoveSubscription forgets it and its servers.
@@ -534,6 +596,13 @@ func (a *App) ImportText(text string) ([]model.Server, error) {
 		if !have[servers[i].ID] {
 			a.st.Servers = append(a.st.Servers, servers[i])
 			a.st.Subscriptions[manual].ServerIDs = append(a.st.Subscriptions[manual].ServerIDs, servers[i].ID)
+			continue
+		}
+		// Pasted again: a record the previous version saved as unsupported takes the new parse.
+		for j := range a.st.Servers {
+			if a.st.Servers[j].ID == servers[i].ID && a.st.Servers[j].SubID == ManualSubID && a.st.Servers[j].Unsupported != "" {
+				a.st.Servers[j] = servers[i]
+			}
 		}
 	}
 	a.saveLocked()

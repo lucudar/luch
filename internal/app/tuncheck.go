@@ -42,7 +42,15 @@ type tunProbe struct {
 	dns       string         // host:port of the TUN's DNS server
 	targets   []tunTarget
 	tls       *tls.Config // nil: system roots (tests trust their own server)
+	// report gets one line with the timeline of the check (adapter, DNS, HTTPS), success
+	// or not: on a real PC "connected" took 7-9 s, and the log said nothing about where.
+	report func(string)
 }
+
+// dnsResend: how often an unanswered TUN DNS query is sent again within one attempt. A
+// fresh TUN may lose the first packets; waiting the whole attempt (3 s) for one lost
+// answer made connecting take 7-9 s on a real PC.
+var dnsResend = 250 * time.Millisecond
 
 func tunPrefixes() []netip.Prefix {
 	return []netip.Prefix{netip.MustParsePrefix(xrayconf.TunAddr4).Masked(), netip.MustParsePrefix(xrayconf.TunAddr6).Masked()}
@@ -79,24 +87,54 @@ func inPrefixes(a netip.Addr, ps []netip.Prefix) bool {
 	return false
 }
 
-// tunCheck is Options.TunCheck by default.
-func tunCheck(ctx context.Context, timeout time.Duration) error {
+// tunCheck is Options.TunCheck by default; report gets the timeline.
+func tunCheck(ctx context.Context, timeout time.Duration, report func(string)) error {
 	local := tunPrefixes()
-	p := tunProbe{adapterUp: adapterUp(tunName(), local), local: local, dns: net.JoinHostPort(xrayconf.TunDNS4, "53"), targets: tunCheckTargets}
+	p := tunProbe{adapterUp: adapterUp(tunName(), local), local: local, dns: net.JoinHostPort(xrayconf.TunDNS4, "53"), targets: tunCheckTargets, report: report}
 	return p.run(ctx, timeout)
 }
 
+// tunTimeline is what one check saw, for the log.
+type tunTimeline struct {
+	start               time.Time
+	adapter, dns, https time.Duration // since start; 0 = not reached
+	dnsSends, attempts  int
+}
+
+func (t *tunTimeline) line(err error) string {
+	ms := func(d time.Duration) string {
+		if d == 0 {
+			return "нет"
+		}
+		return fmt.Sprintf("%d мс", d.Milliseconds())
+	}
+	s := fmt.Sprintf("адаптер с адресом: %s, ответ DNS: %s (отправок запроса: %d), HTTPS через адаптер: %s, попыток: %d",
+		ms(t.adapter), ms(t.dns), t.dnsSends, ms(t.https), t.attempts)
+	if err != nil {
+		return fmt.Sprintf("проверка TUN не прошла за %d мс: %s", time.Since(t.start).Milliseconds(), s)
+	}
+	return fmt.Sprintf("проверка TUN прошла за %d мс: %s", time.Since(t.start).Milliseconds(), s)
+}
+
 // run retries until timeout: Windows may take a few seconds to configure a new adapter.
-func (p tunProbe) run(ctx context.Context, timeout time.Duration) error {
+func (p tunProbe) run(ctx context.Context, timeout time.Duration) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	tl := &tunTimeline{start: time.Now()}
+	if p.report != nil {
+		defer func() { p.report(tl.line(err)) }()
+	}
 	var last error
 	seen := false // the adapter has been seen at least once
 	for {
 		if p.adapterUp() {
+			if !seen {
+				tl.adapter = time.Since(tl.start)
+			}
 			seen = true
 			for _, t := range p.targets {
-				err := p.once(ctx, t)
+				tl.attempts++
+				err := p.once(ctx, t, tl)
 				if err == nil {
 					return nil
 				}
@@ -119,12 +157,16 @@ func (p tunProbe) run(ctx context.Context, timeout time.Duration) error {
 	}
 }
 
-func (p tunProbe) once(ctx context.Context, t tunTarget) error {
+func (p tunProbe) once(ctx context.Context, t tunTarget, tl *tunTimeline) error {
 	qctx, qc := context.WithTimeout(ctx, 3*time.Second)
-	err := dnsAsk(qctx, p.dns, t.host)
+	sends, err := dnsAsk(qctx, p.dns, t.host, dnsResend)
 	qc()
+	tl.dnsSends += sends
 	if err != nil {
 		return fmt.Errorf("DNS через TUN не отвечает (%s)", shortNetErr(err))
+	}
+	if tl.dns == 0 {
+		tl.dns = time.Since(tl.start)
 	}
 	d := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{Proxy: nil, DialContext: d.DialContext, TLSHandshakeTimeout: 5 * time.Second, DisableKeepAlives: true, TLSClientConfig: p.tls}
@@ -162,20 +204,24 @@ func (p tunProbe) once(ctx context.Context, t tunTarget) error {
 	if resp.StatusCode >= 500 {
 		return fmt.Errorf("соединения через TUN не устанавливаются (HTTP %d)", resp.StatusCode)
 	}
+	tl.https = time.Since(tl.start)
 	return nil
 }
 
-// dnsAsk sends one A query for name over UDP to server and waits for an answer with the
-// same random ID. Any answer counts (also "no such name"): the point is that DNS answers.
-func dnsAsk(ctx context.Context, server, name string) error {
+// dnsAsk sends an A query for name over UDP to server and waits for an answer with the
+// same random ID, sending the same query again every resend (as resolvers retransmit) until
+// ctx ends. Any answer counts (also "no such name"): the point is that DNS answers. sends
+// is how many times the query went out.
+func dnsAsk(ctx context.Context, server, name string, resend time.Duration) (sends int, err error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "udp", server)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer c.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.SetDeadline(dl)
+	end, ok := ctx.Deadline()
+	if !ok {
+		end = time.Now().Add(3 * time.Second)
 	}
 	var id [2]byte
 	_, _ = rand.Read(id[:])
@@ -185,17 +231,32 @@ func dnsAsk(ctx context.Context, server, name string) error {
 		q = append(q, label...)
 	}
 	q = append(q, 0, 0, 1, 0, 1)
-	if _, err := c.Write(q); err != nil {
-		return err
-	}
 	b := make([]byte, 1500)
 	for {
-		n, err := c.Read(b)
-		if err != nil {
-			return err
+		if _, err := c.Write(q); err != nil {
+			return sends, err
 		}
-		if n >= 12 && b[0] == id[0] && b[1] == id[1] && b[2]&0x80 != 0 {
-			return nil
+		sends++
+		next := time.Now().Add(resend)
+		if resend <= 0 || next.After(end) {
+			next = end
+		}
+		_ = c.SetReadDeadline(next)
+		for {
+			n, err := c.Read(b)
+			if err != nil {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() && time.Now().Before(end) && ctx.Err() == nil {
+					break // send again
+				}
+				if ctx.Err() != nil {
+					return sends, ctx.Err()
+				}
+				return sends, err
+			}
+			if n >= 12 && b[0] == id[0] && b[1] == id[1] && b[2]&0x80 != 0 {
+				return sends, nil
+			}
 		}
 	}
 }

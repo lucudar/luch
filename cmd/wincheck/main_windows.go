@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"luch/internal/app"
@@ -129,6 +130,10 @@ func main() {
 			windowStep()
 		case "cleanup":
 			cleanupStep()
+		case "bench":
+			benchStep()
+		case "hysteria":
+			hysteriaStep()
 		default:
 			fail("args", "unknown step %q", *step)
 		}
@@ -159,7 +164,17 @@ type harness struct {
 	// must already leave from the TUN address ("connected" not before traffic goes
 	// through the adapter).
 	ons []onProbe
+	// logHook, when set, sees every engine log line (bench: timings from the log).
+	logHook func(t time.Time, line string)
+	// close shuts the engine down and removes its data folder (also run at cleanup).
+	close func()
 }
+
+// buildHook, when set, rewrites every core config the engine builds (bench variants).
+var buildHook func(cfg []byte) []byte
+
+// The local ports of the last config built: the bench talks to the proxy directly.
+var lastSocksPort, lastHTTPPort atomic.Int64
 
 type onProbe struct {
 	at      time.Time
@@ -220,8 +235,19 @@ func newHarness(mode string, killSwitch bool) *harness {
 	if err := prepareGeo(dir); err != nil {
 		logf("geo databases not prepared (%v): connecting without them", err)
 	}
+	deps := app.RealDeps()
+	build := deps.Build
+	deps.Build = func(in app.BuildInput) ([]byte, error) {
+		lastSocksPort.Store(int64(in.SocksPort))
+		lastHTTPPort.Store(int64(in.HTTPPort))
+		cfg, err := build(in)
+		if err == nil && buildHook != nil {
+			cfg = buildHook(cfg)
+		}
+		return cfg, err
+	}
 	a, err := app.New(app.Options{
-		DataDir: dir, CoreDir: *coreDir, Deps: app.RealDeps(),
+		DataDir: dir, CoreDir: *coreDir, Deps: deps,
 		Emit: func(ev string, data any) {
 			switch v := data.(type) {
 			case model.Status:
@@ -245,6 +271,12 @@ func newHarness(mode string, killSwitch bool) *harness {
 			case string:
 				if ev == app.EventLog {
 					logf("  engine: %s", v)
+					h.mu.Lock()
+					hook := h.logHook
+					h.mu.Unlock()
+					if hook != nil {
+						hook(time.Now(), v)
+					}
 				}
 			}
 		},
@@ -257,10 +289,14 @@ func newHarness(mode string, killSwitch bool) *harness {
 		logf("startup: %v", err)
 	}
 	h.app = a
-	atCleanup(func() {
-		app.Shutdown(a)
-		os.RemoveAll(dir)
-	})
+	var once sync.Once
+	h.close = func() {
+		once.Do(func() {
+			app.Shutdown(a)
+			os.RemoveAll(dir)
+		})
+	}
+	atCleanup(h.close)
 	s := a.GetSettings()
 	s.Mode = mode
 	s.KillSwitch = killSwitch

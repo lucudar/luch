@@ -1,0 +1,121 @@
+# Where the speed goes on real Windows: the same bench harness (cmd/wincheck -step bench)
+# compiled against two engines (the base ref and this commit), run alternately on one runner.
+# Numbers only; leak, kill switch and process checks stay in windows-check.yml.
+# Delay and loss are added with WinDivert (CI only, never shipped): pinned release, checksum.
+name: windows-bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Ref of the engine to compare with"
+        required: false
+        default: "01f9beb6f2a8b994485070fc6095634ce6a8b655"
+      rounds:
+        description: "Alternating rounds (base, head) x N"
+        required: false
+        default: "2"
+      variants:
+        description: "Also TUN variants (MTU 9000, sing-box in front) on head: true/false"
+        required: false
+        default: "true"
+
+permissions:
+  contents: read
+
+env:
+  XRAY_TAG: v26.12.22
+  SINGBOX_VERSION: 1.14.11
+  SINGBOX_SHA256: 8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405
+  WINDIVERT_URL: https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+  WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cores and WinDivert (pinned, checksums verified)
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force core | Out-Null
+          $base = "https://github.com/XTLS/Xray-core/releases/download/$env:XRAY_TAG/Xray-windows-64.zip"
+          Invoke-WebRequest $base -OutFile xray.zip
+          Invoke-WebRequest "$base.dgst" -OutFile xray.zip.dgst
+          $want = (Select-String -Path xray.zip.dgst -Pattern '^SHA2-256=\s*(\w+)').Matches[0].Groups[1].Value.ToLower()
+          $got = (Get-FileHash xray.zip -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $got) { throw "Xray checksum $got != $want" }
+          Expand-Archive xray.zip -DestinationPath xray -Force
+          $sb = "https://github.com/SagerNet/sing-box/releases/download/v$env:SINGBOX_VERSION/sing-box-$env:SINGBOX_VERSION-windows-amd64.zip"
+          Invoke-WebRequest $sb -OutFile sb.zip
+          $got = (Get-FileHash sb.zip -Algorithm SHA256).Hash.ToLower()
+          if ($env:SINGBOX_SHA256 -ne $got) { throw "sing-box checksum $got != $env:SINGBOX_SHA256" }
+          Expand-Archive sb.zip -DestinationPath sb -Force
+          Copy-Item xray/xray.exe, xray/wintun.dll core
+          Copy-Item "sb/sing-box-$env:SINGBOX_VERSION-windows-amd64/sing-box.exe" core
+          Invoke-WebRequest $env:WINDIVERT_URL -OutFile wd.zip
+          $got = (Get-FileHash wd.zip -Algorithm SHA256).Hash.ToLower()
+          if ($env:WINDIVERT_SHA256 -ne $got) { throw "WinDivert checksum $got != $env:WINDIVERT_SHA256" }
+          Expand-Archive wd.zip -DestinationPath wd -Force
+          New-Item -ItemType Directory -Force windivert | Out-Null
+          Copy-Item wd/WinDivert-2.2.2-A/x64/WinDivert.dll, wd/WinDivert-2.2.2-A/x64/WinDivert64.sys windivert
+          Get-ChildItem core, windivert
+
+      - name: Build the bench against head and base engines
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go build -o wincheck-head.exe ./cmd/wincheck
+          git worktree add base-src "${{ github.event.inputs.base }}"
+          # Same harness for both: this commit's cmd/wincheck over the base engine.
+          Remove-Item -Recurse -Force base-src/cmd/wincheck
+          Copy-Item -Recurse cmd/wincheck base-src/cmd/wincheck
+          Push-Location base-src; go build -o ../wincheck-base.exe ./cmd/wincheck; Pop-Location
+          "base: $(git -C base-src rev-parse --short HEAD), head: $(git rev-parse --short HEAD)" | Tee-Object -FilePath bench-refs.txt
+
+      - name: Bench (alternating base and head)
+        timeout-minutes: 75
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force bench-out | Out-Null
+          Move-Item bench-refs.txt bench-out/
+          $n = [int]"${{ github.event.inputs.rounds }}"
+          for ($i = 1; $i -le $n; $i++) {
+            ./wincheck-base.exe -step bench -label base -core "$PWD/core" -windivert "$PWD/windivert" -out bench-out -deadline 1500s
+            $v = if ("${{ github.event.inputs.variants }}" -eq "true") { "-variants" } else { "" }
+            ./wincheck-head.exe -step bench -label head -core "$PWD/core" -windivert "$PWD/windivert" -out bench-out -deadline 1800s $v
+          }
+          ./wincheck-head.exe -step cleanup -core "$PWD/core" -out bench-out -deadline 120s
+
+      - name: Summary (median per build)
+        if: always()
+        timeout-minutes: 2
+        run: |
+          if (-not (Test-Path bench-out/bench.jsonl)) { "no results"; exit 1 }
+          $r = Get-Content bench-out/bench.jsonl | ForEach-Object { $_ | ConvertFrom-Json }
+          $g = $r | Group-Object impair, server, mode, metric, label | ForEach-Object {
+            $v = @($_.Group | ForEach-Object { [double]$_.value } | Sort-Object)
+            $m = $v[[int][math]::Floor(($v.Count - 1) / 2)]
+            [pscustomobject]@{ impair = $_.Group[0].impair; server = $_.Group[0].server; mode = $_.Group[0].mode; metric = $_.Group[0].metric; label = $_.Group[0].label; median = $m; runs = $v.Count; unit = $_.Group[0].unit }
+          }
+          $g | Sort-Object impair, server, mode, metric, label | Format-Table -AutoSize | Out-String -Width 300 | Tee-Object -FilePath bench-out/summary.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ github.run_id }}
+          path: bench-out/
+          retention-days: 14
