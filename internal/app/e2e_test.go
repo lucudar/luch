@@ -399,6 +399,7 @@ func TestEndToEndFreezeAndAutoSwitch(t *testing.T) {
 		OpenElevated: func(ctx context.Context, o tun.Options) (tun.Elevated, error) {
 			return nil, tun.ErrNeedSetup
 		},
+		IsAdmin: func() bool { return false },
 	})
 	if err != nil {
 		t.Fatal(err)

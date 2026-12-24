@@ -161,3 +161,11 @@ type ImportRequest struct {
 	Kind string `json:"kind"` // subscription|server|profile
 	Host string `json:"host"` // host part only, never the full URL
 }
+
+// CoreInfo describes one installed proxy core for the settings screen.
+type CoreInfo struct {
+	Name      string `json:"name"`      // xray|singbox
+	Version   string `json:"version"`   // "" = not found
+	License   string `json:"license"`   // MPL-2.0|GPL-3.0
+	SourceURL string `json:"sourceURL"` // source of exactly this version
+}

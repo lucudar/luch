@@ -162,20 +162,6 @@ func (a *App) Connect(serverID string) error {
 		*s = model.Status{State: model.StateConnecting, Step: StepSub, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
 	})
 
-	if _, err := a.opt.Core.Version(ctx); err != nil {
-		return fail(atStep(StepCore, fmt.Errorf("ядро Xray не найдено рядом с программой (папка core): %w", err)))
-	}
-	ports, err := prober.FreePorts(3)
-	if err != nil {
-		return fail(err)
-	}
-	c.socksPort, c.httpPort, c.apiPort = ports[0], ports[1], ports[2]
-	if c.mode == "tun" || (!sysproxy.Supported() && !a.opt.OpenLocalProxy) {
-		c.user, c.pass = prober.RandomToken(8), prober.RandomToken(16)
-	}
-	// Windows' system proxy has no place for a password, so in proxy mode the local
-	// ports stay open to programs on this PC (random ports, 127.0.0.1 only). The UI says so.
-
 	if c.mode == "tun" {
 		c.bindIface = prober.DefaultInterface(tunName())
 		a.resolve.warm(ctx, a.servers(""))
@@ -194,6 +180,20 @@ func (a *App) Connect(serverID string) error {
 		}
 		c.elev = elev
 	}
+
+	if _, err := a.opt.Core.Version(ctx); err != nil {
+		return fail(atStep(StepCore, fmt.Errorf("ядро Xray не найдено рядом с программой (папка core): %w", err)))
+	}
+	ports, err := prober.FreePorts(3)
+	if err != nil {
+		return fail(err)
+	}
+	c.socksPort, c.httpPort, c.apiPort = ports[0], ports[1], ports[2]
+	if c.mode == "tun" || (!sysproxy.Supported() && !a.opt.OpenLocalProxy) {
+		c.user, c.pass = prober.RandomToken(8), prober.RandomToken(16)
+	}
+	// Windows' system proxy has no place for a password, so in proxy mode the local
+	// ports stay open to programs on this PC (random ports, 127.0.0.1 only). The UI says so.
 
 	var server model.Server
 	if c.auto {

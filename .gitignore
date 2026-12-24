@@ -7,8 +7,10 @@ frontend/dist/
 /release/
 /dist/
 # runtime data, downloaded cores and databases
-data/
-core/
+/data/
+/core/
+/server-core/
+/app/
 *.dat
 wincheck-out/
 # local notes

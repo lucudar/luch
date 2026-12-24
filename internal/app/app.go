@@ -770,6 +770,26 @@ func (a *App) CoreVersion() (string, error) {
 	return a.opt.Core.Version(a.ctx())
 }
 
+// CoreVersions lists both cores with their licences and the source of that exact version.
+// UpdateCore updates Xray only; sing-box comes with the .zip.
+func (a *App) CoreVersions() []model.CoreInfo {
+	xv, _ := a.opt.Core.Version(a.ctx())
+	sv := ""
+	if a.opt.SingBox != nil {
+		sv, _ = a.opt.SingBox.Version(a.ctx())
+	}
+	src := func(repo, tag string) string { return "https://github.com/" + repo + "/tree/" + tag }
+	out := []model.CoreInfo{{Name: "xray", Version: xv, License: "MPL-2.0", SourceURL: src("XTLS/Xray-core", "v"+xv)}}
+	si := model.CoreInfo{Name: "singbox", Version: sv, License: "GPL-3.0", SourceURL: src("SagerNet/sing-box", "v"+core.SingBoxVersion)}
+	if sv != "" {
+		si.SourceURL = src("SagerNet/sing-box", "v"+sv)
+	}
+	if xv == "" {
+		out[0].SourceURL = src("XTLS/Xray-core", brand.CoreVersion)
+	}
+	return append(out, si)
+}
+
 // UpdateCore installs the newest Xray release (checked against its .dgst). While
 // connected the download goes through the tunnel and the connection restarts afterwards.
 func (a *App) UpdateCore() (string, error) {
