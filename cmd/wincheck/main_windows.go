@@ -144,6 +144,8 @@ func main() {
 			tunBusyStep()
 		case "dnsreauth":
 			dnsReauthStep()
+		case "tunreauth":
+			tunReauthStep()
 		default:
 			fail("args", "unknown step %q", *step)
 		}

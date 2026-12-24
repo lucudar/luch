@@ -92,28 +92,7 @@ func dnsReauthStep() {
 			// firewall's default policy set again, the TUN's network category switched.
 			dns := net.JoinHostPort(tunDNS(), "53")
 			var toggles atomic.Int32
-			churn := func(stop <-chan struct{}) {
-				for i := 0; ; i++ {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					switch i % 4 {
-					case 0:
-						_, _ = cmdOut("netsh", "advfirewall", "firewall", "add", "rule", "name="+rule, "dir=out", "action=allow", "protocol=UDP", "remoteport=9")
-					case 1:
-						_, _ = cmdOut("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound")
-					case 2:
-						_, _ = cmdOut("netsh", "advfirewall", "firewall", "delete", "rule", "name="+rule)
-					case 3:
-						cat := []string{"Private", "Public"}[(i/4)%2]
-						_, _ = ps(fmt.Sprintf("Set-NetConnectionProfile -InterfaceAlias '%s' -NetworkCategory %s -ErrorAction SilentlyContinue", tunName, cat))
-					}
-					toggles.Add(1)
-					time.Sleep(100 * time.Millisecond)
-				}
-			}
+			churn := policyChurn(rule, &toggles)
 			sent, lost := dnsStorm(dns, 10*time.Second, churn)
 			if !expect(lost == 0, label+": no DNS answer lost while the WFP policy changes", "%d of %d lost, %d policy changes", lost, sent, toggles.Load()) {
 				wfpDropReport(label + ", policy changes")
