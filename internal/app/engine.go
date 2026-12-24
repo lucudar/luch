@@ -145,7 +145,9 @@ func (a *App) step(state, code, text string) {
 // pendingConnect is a Connect in progress. A Connect to another server and Disconnect
 // cancel it at once instead of waiting for it (0.3.2 queued them on connectMu: a click on a
 // server connected, then the queued second Connect tore that connection down and started
-// over); a Connect to the same server waits for it and shares its result.
+// over); a Connect to the same server waits for it and shares its result, but only while
+// it is live: an attempt cancelled by Disconnect is never joined. The last click wins, also
+// when a Disconnect and a newer Connect wait for connectMu together (App.clicks).
 type pendingConnect struct {
 	serverID string
 	cancel   context.CancelFunc
@@ -162,8 +164,9 @@ func (a *App) Connect(serverID string) error { return a.connect(serverID, false)
 // connect: force restarts even a connection to the same server (settings changed).
 func (a *App) connect(serverID string, force bool) error {
 	a.pendMu.Lock()
+	a.clicks++ // the last click wins (Connect or Disconnect)
 	if p := a.pend; p != nil {
-		if p.serverID == serverID && !force {
+		if p.serverID == serverID && !force && !p.cancelled {
 			a.pendMu.Unlock()
 			a.logf("app", "подключение к этому серверу уже идёт")
 			<-p.done
@@ -267,7 +270,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 
 	if c.mode == "tun" {
 		c.bindIface = prober.DefaultInterface(tunName())
-		a.warmServers(ctx)
+		a.warmServers(ctx, serverID)
 		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tunPrefixes()})
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
@@ -380,18 +383,30 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 // cancelled at once, and so is a running switch or restart, so the button works right away.
 func (a *App) Disconnect() error {
 	a.pendMu.Lock()
+	a.clicks++
+	mine := a.clicks
 	if p := a.pend; p != nil {
 		p.cancelled = true
 		p.cancel()
+		a.pend = nil // a new Connect to the same server starts afresh, it does not join this one
 	}
-	a.pendMu.Unlock()
 	a.mu.Lock()
 	if c := a.conn; c != nil {
 		c.cancel()
 	}
 	a.mu.Unlock()
+	a.pendMu.Unlock()
 	a.connectMu.Lock()
 	defer a.connectMu.Unlock()
+	a.pendMu.Lock()
+	newer := a.clicks != mine
+	a.pendMu.Unlock()
+	if newer {
+		// «Подключиться» was pressed after this «Отключить»: that Connect replaces the old
+		// connection itself (or has already); tearing down now would undo the newer click.
+		a.logf("app", "после «Отключить» уже нажато «Подключиться»: отключение не нужно")
+		return nil
+	}
 	a.disconnectLocked(true)
 	return nil
 }

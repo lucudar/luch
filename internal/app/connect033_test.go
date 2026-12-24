@@ -87,6 +87,7 @@ func newConnLab(t *testing.T, check func(ctx context.Context, n int32) error, li
 		}
 		l.ids = append(l.ids, ss[0].ID)
 	}
+	a.warmWG.Wait() // background address searches done before the test sets its resolver
 	s := a.GetSettings()
 	s.Mode = "tun"
 	if err := a.SaveSettings(s); err != nil {
@@ -247,13 +248,13 @@ func TestServerAddressFoundBeforeTun(t *testing.T) {
 		"vless://"+testUUID+"@127.0.0.1:10?type=tcp&security=none&encryption=none#IP")
 	a := l.a
 	var lookups atomic.Int32
-	a.resolve.lookupFn = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	a.resolve.setLookup(func(ctx context.Context, host string) ([]netip.Addr, error) {
 		lookups.Add(1)
 		if host != "vpn.luch-lab.example" {
 			return nil, &net.DNSError{Err: "no such host", Name: host}
 		}
 		return []netip.Addr{netip.MustParseAddr("2001:db8::7"), netip.MustParseAddr("203.0.113.7")}, nil
-	}
+	})
 	last := func() BuildInput { l.mu.Lock(); defer l.mu.Unlock(); return l.builds[len(l.builds)-1] }
 	if err := a.Connect(l.ids[0]); err != nil {
 		t.Fatal(err)

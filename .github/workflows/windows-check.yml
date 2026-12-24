@@ -23,7 +23,7 @@ env:
 jobs:
   check:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh
@@ -112,9 +112,9 @@ jobs:
 
       - name: Server by name, dead first DNS (TUN, VLESS and Hysteria 2; before/after)
         if: always() && contains(github.event.inputs.steps, 'dnsname')
-        timeout-minutes: 10
+        timeout-minutes: 14
         continue-on-error: true
-        run: ./wincheck.exe -step dnsname -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step dnsname -core "$PWD/app/core" -out wincheck-out -deadline 720s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')

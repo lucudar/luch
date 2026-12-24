@@ -17,7 +17,7 @@ func RealDeps() Deps {
 			return xrayconf.Build(xrayconf.Input{
 				Server: in.Server, Settings: in.Settings, Profile: in.Profile,
 				SocksPort: in.SocksPort, HTTPPort: in.HTTPPort, User: in.User, Pass: in.Pass,
-				APIPort: in.APIPort, GeoDir: in.GeoDir, TunName: in.TunName, LogPath: in.LogPath, ServerIP: in.ServerIP,
+				APIPort: in.APIPort, GeoDir: in.GeoDir, TunName: in.TunName, LogPath: in.LogPath, ServerIP: in.ServerIP, ServerIPs: in.ServerIPs,
 			})
 		},
 		BuiltInProfile: routing.BuiltIn,

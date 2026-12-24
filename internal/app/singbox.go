@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"luch/internal/xrayconf"
 	"net"
 	"net/netip"
 	"sync"
@@ -33,7 +34,7 @@ type resolver struct {
 	mu    sync.Mutex
 	cache map[string]resolved // host -> address
 	netID string              // network the cache belongs to
-	// lookupFn replaces the system resolver in tests.
+	// lookupFn replaces the system resolver in tests (setLookup).
 	lookupFn func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
@@ -41,41 +42,62 @@ type resolved struct {
 	ip   string
 	at   time.Time     // when it was found
 	took time.Duration // how long the lookup took
+	// stale: older than resolveTTL or a connection with it failed. A stale address is
+	// looked up again first and used only if that fails (a frozen tunnel or the kill switch
+	// can leave no working DNS exactly when a switch needs the address).
+	stale bool
+	// retried: when a new lookup of a stale address last failed; for staleRetry the old
+	// address is given at once (warmServers and serverIPs ask for the same name in a row).
+	retried time.Time
 }
 
-// resolveTTL: a found address is used this long; also dropped on another network and after
-// a failed connection.
+const staleRetry = 10 * time.Second
+
+// resolveTTL: after this a found address is looked up again (kept as a fallback). Only
+// another network drops it.
 const resolveTTL = 30 * time.Minute
+
+// staleLookup: how long a new lookup may take when a previous address is at hand.
+const staleLookup = 1500 * time.Millisecond
 
 var fakeDNS4 = netip.MustParsePrefix("198.18.0.0/15")
 
-func (r *resolver) get(host string) (resolved, bool) {
+func (r *resolver) setLookup(fn func(ctx context.Context, host string) ([]netip.Addr, error)) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	v, ok := r.cache[host]
-	if ok && time.Since(v.at) > resolveTTL {
-		delete(r.cache, host)
-		return resolved{}, false
-	}
-	return v, ok
+	r.lookupFn = fn
+	r.mu.Unlock()
 }
 
-// network drops every address when the network changed.
-func (r *resolver) network(id string) {
+// get: the cached address and whether it is still fresh.
+func (r *resolver) get(host string) (v resolved, fresh, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok = r.cache[host]
+	return v, ok && !v.stale && time.Since(v.at) <= resolveTTL, ok
+}
+
+// network drops every address when the network changed (true: it did).
+func (r *resolver) network(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.netID != id {
 		r.cache = nil
 		r.netID = id
+		return true
 	}
+	return false
 }
 
-// forget drops hosts (after a failed connection: the address may have changed).
+// forget marks hosts stale after a failed connection (the address may have changed): the
+// next connection looks them up again, and falls back to this address if that fails.
 func (r *resolver) forget(hosts ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, h := range hosts {
-		delete(r.cache, h)
+		if v, ok := r.cache[h]; ok {
+			v.stale, v.retried = true, time.Time{}
+			r.cache[h] = v
+		}
 	}
 }
 
@@ -86,39 +108,64 @@ func (r *resolver) lookup(ctx context.Context, host string) (string, error) {
 	return v.ip, err
 }
 
-// lookupInfo also says whether the address came from the cache.
+// lookupInfo also says whether the address came from the cache (v.stale: the new lookup
+// failed and the previous address is used; v.took is then that failed lookup's time).
 func (r *resolver) lookupInfo(ctx context.Context, host string) (resolved, bool, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return resolved{ip: ip.Unmap().String()}, false, nil
 	}
-	if v, ok := r.get(host); ok {
-		return v, true, nil
+	old, fresh, have := r.get(host)
+	if fresh {
+		return old, true, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	if have && old.stale && !old.retried.IsZero() && time.Since(old.retried) < staleRetry {
+		old.took = 0
+		return old, true, nil
+	}
+	limit := 4 * time.Second
+	if have {
+		limit = staleLookup
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	t0 := time.Now()
+	r.mu.Lock()
 	look := r.lookupFn
+	r.mu.Unlock()
 	if look == nil {
 		look = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
+	t0 := time.Now()
 	addrs, err := look(ctx, host)
 	took := time.Since(t0)
-	if err != nil {
-		return resolved{took: took}, false, fmt.Errorf("не удалось узнать адрес сервера %s: %w", host, err)
-	}
 	var pick netip.Addr
-	for _, a := range addrs {
-		a = a.Unmap()
-		if fakeDNS4.Contains(a) || a.IsLoopback() || a.IsUnspecified() {
-			continue
-		}
-		if !pick.IsValid() || (a.Is4() && !pick.Is4()) {
-			pick = a // prefer IPv4: IPv6 often has no route outside the tunnel
+	if err == nil {
+		for _, a := range addrs {
+			a = a.Unmap()
+			if fakeDNS4.Contains(a) || a.IsLoopback() || a.IsUnspecified() {
+				continue
+			}
+			if !pick.IsValid() || (a.Is4() && !pick.Is4()) {
+				pick = a // prefer IPv4: IPv6 often has no route outside the tunnel
+			}
 		}
 	}
 	if !pick.IsValid() {
+		if have {
+			old.stale, old.retried = true, time.Now()
+			r.mu.Lock()
+			if cur, ok := r.cache[host]; ok && cur.at.Equal(old.at) {
+				cur.stale, cur.retried = true, old.retried
+				r.cache[host] = cur
+			}
+			r.mu.Unlock()
+			old.took = took
+			return old, true, nil
+		}
+		if err != nil {
+			return resolved{took: took}, false, fmt.Errorf("не удалось узнать адрес сервера %s: %w", host, err)
+		}
 		return resolved{took: took}, false, errors.New("не удалось узнать настоящий адрес сервера " + host)
 	}
 	v := resolved{ip: pick.String(), at: time.Now(), took: took}
@@ -131,9 +178,9 @@ func (r *resolver) lookupInfo(ctx context.Context, host string) (resolved, bool,
 	return v, false, nil
 }
 
-// warm resolves the given hosts at once, in parallel (before TUN starts).
-func (r *resolver) warm(ctx context.Context, hosts []string) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+// warm resolves the given hosts at once, in parallel, for at most limit.
+func (r *resolver) warm(ctx context.Context, hosts []string, limit time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
@@ -141,7 +188,11 @@ func (r *resolver) warm(ctx context.Context, hosts []string) {
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
 			_, _, _ = r.lookupInfo(ctx, h)
 		}(h)
@@ -152,6 +203,9 @@ func (r *resolver) warm(ctx context.Context, hosts []string) {
 // serverHosts: the names a core looks up for this server (its address and, for XHTTP with a
 // separate download server, that one too), no IP literals.
 var serverHosts = func(s model.Server) []string {
+	if s.Core == model.CoreXray || s.Core == "" {
+		return xrayconf.DialHosts(s)
+	}
 	if s.Address == "" {
 		return nil
 	}
@@ -163,28 +217,87 @@ var serverHosts = func(s model.Server) []string {
 
 func (a *App) dialHosts(s model.Server) []string { return serverHosts(s) }
 
-// warmServers finds the addresses of every server before TUN starts (at most 200 names):
-// a switch later, under TUN or the kill switch, has them at hand.
-func (a *App) warmServers(ctx context.Context) {
-	a.resolve.network(a.opt.NetworkID())
+// warmServers, before TUN starts, finds the addresses the connection needs now: the chosen
+// server's names, or in auto mode those of the best-ranked candidates. At most 3 s. The
+// other servers are looked up in the background (warmAll: at startup, after a subscription
+// update or a pasted link, and here on another network), so a long subscription costs the
+// connection nothing even when every lookup waits on a dead first DNS server.
+func (a *App) warmServers(ctx context.Context, serverID string) {
+	changed := a.resolve.network(a.opt.NetworkID())
+	var need []model.Server
+	if serverID != "" {
+		if s, err := a.serverByID(serverID); err == nil {
+			need = append(need, s)
+		}
+	} else {
+		all := filterServers(a.servers(""), func(s model.Server) bool { return s.Unsupported == "" })
+		if len(all) > 0 {
+			ranked := prober.Rank(all, a.lastProbes(), nil)
+			need = ranked[:min(3, len(ranked))]
+		}
+	}
+	hosts := hostsOf(need, 16)
+	t0 := time.Now()
+	a.resolve.warm(ctx, hosts, 3*time.Second)
+	if len(hosts) > 0 {
+		a.logf("app", "адрес сервера для подключения найден заранее: имён %d, %d мс", len(hosts), time.Since(t0).Milliseconds())
+	}
+	if changed {
+		a.warmAll("в новой сети")
+	}
+}
+
+// hostsOf: the distinct dial names of servers, at most max.
+func hostsOf(servers []model.Server, max int) []string {
 	seen := map[string]bool{}
 	var hosts []string
-	for _, s := range a.servers("") {
+	for _, s := range servers {
 		if s.Unsupported != "" {
 			continue
 		}
-		for _, h := range a.dialHosts(s) {
-			if !seen[h] && len(hosts) < 200 {
+		for _, h := range serverHosts(s) {
+			if !seen[h] && len(hosts) < max {
 				seen[h] = true
 				hosts = append(hosts, h)
 			}
 		}
 	}
-	t0 := time.Now()
-	a.resolve.warm(ctx, hosts)
-	if len(hosts) > 0 {
-		a.logf("app", "адреса серверов найдены заранее: имён %d, %d мс", len(hosts), time.Since(t0).Milliseconds())
+	return hosts
+}
+
+// warmAll looks up the names of every server (at most 200) in the background, so that a
+// switch later, under TUN or the kill switch, has them at hand. Never waited on by Connect.
+func (a *App) warmAll(why string) {
+	netID := a.opt.NetworkID()
+	ctx := a.bg
+	if ctx == nil {
+		return
 	}
+	a.warmWG.Add(1)
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer a.warmWG.Done()
+		a.warmMu.Lock()
+		defer a.warmMu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		a.resolve.network(netID)
+		hosts := hostsOf(a.servers(""), 200)
+		if len(hosts) == 0 {
+			return
+		}
+		t0 := time.Now()
+		a.resolve.warm(ctx, hosts, time.Minute)
+		found := 0
+		for _, h := range hosts {
+			if _, fresh, _ := a.resolve.get(h); fresh {
+				found++
+			}
+		}
+		a.logf("app", "адреса серверов найдены заранее (%s): %d из %d, %d мс", why, found, len(hosts), time.Since(t0).Milliseconds())
+	}()
 }
 
 // serverIPs, in TUN mode, gives the core the addresses of an Xray server's names, so that it
@@ -209,6 +322,8 @@ func (a *App) serverIPs(ctx context.Context, server model.Server) (string, map[s
 		case err != nil:
 			a.logf("app", "%s задан именем, найти его заранее не удалось за %d мс: ядро будет искать его само", what, v.took.Milliseconds())
 			continue
+		case v.stale:
+			a.logf("app", "%s задан именем: найти заново не удалось за %d мс, беру прежний адрес (найден %d мин назад)", what, v.took.Milliseconds(), int(time.Since(v.at).Minutes()))
 		case cached:
 			a.logf("app", "%s задан именем: найден заранее за %d мс (%d с назад)", what, v.took.Milliseconds(), int(time.Since(v.at).Seconds()))
 		default:

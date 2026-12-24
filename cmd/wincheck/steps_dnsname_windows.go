@@ -179,8 +179,23 @@ func (c nameCase) summary() string {
 		c.connect.Milliseconds(), c.tunCheck, p(0.5), p(1), len(ds), c.failed, c.usedIP)
 }
 
-// runNameCase connects to link (server by name) in TUN mode and opens fresh connections.
-func runNameCase(link string, keepNames bool, srv *testServer) nameCase {
+// longSub: a subscription of 45 other servers by name (names the fake DNS passes upstream,
+// so each costs Windows' resolver the dead first server's timeout, then NXDOMAIN).
+func longSub(link string) string {
+	var lines []string
+	for i := 0; i < 45; i++ {
+		l := strings.Replace(link, "@"+dnsTestName+":", fmt.Sprintf("@s%02d.other.luch-check.test:", i), 1)
+		if j := strings.LastIndex(l, "#"); j >= 0 {
+			l = l[:j]
+		}
+		lines = append(lines, fmt.Sprintf("%s#other-%02d", l, i))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// runNameCase connects to link (server by name) in TUN mode and opens fresh connections;
+// extra: more servers imported first (a long subscription).
+func runNameCase(link string, keepNames bool, srv *testServer, extra string) nameCase {
 	keepServerNames = keepNames
 	defer func() { keepServerNames = false }()
 	h := newHarness("tun", false)
@@ -202,6 +217,12 @@ func runNameCase(link string, keepNames bool, srv *testServer) nameCase {
 		}
 	}
 	h.mu.Unlock()
+	if extra != "" {
+		if ss, err := h.app.ImportText(extra); err != nil || len(ss) < 40 {
+			res.err = fmt.Errorf("import of the long subscription: %v (%d servers)", err, len(ss))
+			return res
+		}
+	}
 	s, err := h.importLink(link)
 	if err != nil || s.Unsupported != "" {
 		res.err = fmt.Errorf("import: %v %s", err, s.Unsupported)
@@ -296,10 +317,10 @@ func dnsNameStep() {
 			continue
 		}
 		asked := dns.count()
-		before := runNameCase(link, true, c.srv)
+		before := runNameCase(link, true, c.srv, "")
 		logf("MEASURE %s by name, dead first DNS, BEFORE (core resolves the name): %s; err %v; test name asked %d times", c.name, before.summary(), before.err, dns.count()-asked)
 		asked = dns.count()
-		after := runNameCase(link, false, c.srv)
+		after := runNameCase(link, false, c.srv, "")
 		logf("MEASURE %s by name, dead first DNS, AFTER (address given beforehand): %s; err %v; test name asked %d times", c.name, after.summary(), after.err, dns.count()-asked)
 		for _, l := range after.logLines {
 			logf("  engine said: %s", l)
@@ -316,5 +337,15 @@ func dnsNameStep() {
 			}
 		}
 		expect(after.failed == 0 && len(after.conns) > 0 && max < 2500*time.Millisecond, c.name+": every new connection in under 2.5 s", "%s (before: %s)", after.summary(), before.summary())
+		// The same with 45 more servers by name in the list: Connect waits only for the chosen
+		// server's name, the rest are looked up in the background.
+		asked = dns.count()
+		long := runNameCase(link, false, c.srv, longSub(link))
+		logf("MEASURE %s by name, dead first DNS, AFTER, with 45 more servers by name: %s; err %v; test name asked %d times", c.name, long.summary(), long.err, dns.count()-asked)
+		if !expect(long.err == nil, c.name+" with a long subscription: connects through TUN", "%v", long.err) {
+			continue
+		}
+		expect(long.tunCheck >= 0 && long.tunCheck < 3000, c.name+" with a long subscription: TUN ready in under 3 s", "%d ms", long.tunCheck)
+		expect(long.connect < after.connect+1500*time.Millisecond, c.name+" with a long subscription: connect not slower than with one server (+1.5 s)", "%d ms vs %d ms", long.connect.Milliseconds(), after.connect.Milliseconds())
 	}
 }

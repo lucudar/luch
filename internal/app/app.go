@@ -130,6 +130,9 @@ type App struct {
 	connectMu sync.Mutex // one Connect/Disconnect/switch at a time
 	pendMu    sync.Mutex
 	pend      *pendingConnect // the Connect in progress, if any
+	clicks    uint64          // Connect/Disconnect calls so far (pendMu): the last one wins
+	warmMu    sync.Mutex      // one background address search at a time
+	warmWG    sync.WaitGroup  // background address searches running (tests wait on it)
 	uiReady   sync.Once
 	bg        context.Context
 	bgCancel  context.CancelFunc
@@ -302,6 +305,7 @@ func Startup(a *App) error {
 		a.logf("app", "восстановление системного прокси после сбоя: %v", err)
 	}
 	a.openUsage()
+	a.warmAll("при запуске")
 	a.wg.Add(1)
 	go a.subscriptionUpdater()
 	if len(hySubs) > 0 {
@@ -485,6 +489,7 @@ func (a *App) fetchAndStore(sub model.Subscription) (model.Subscription, error) 
 	a.mu.Unlock()
 	a.logf("подписка", "%s: %d серверов; %s", nameOr(got.Name, "подписка"), len(servers), subs.Summary(servers))
 	a.emitSubs()
+	a.warmAll("после обновления подписки")
 	return got, nil
 }
 
@@ -613,6 +618,7 @@ func (a *App) ImportText(text string) ([]model.Server, error) {
 	a.saveLocked()
 	a.mu.Unlock()
 	a.emitSubs()
+	a.warmAll("после добавления ссылки")
 	return forUI(servers), err
 }
 
