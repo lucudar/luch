@@ -21,10 +21,13 @@ import (
 // on) makes Windows authorize open flows again; for the answer of a query already sent
 // this happens on the way in. In runs 51675344183 and 51675347678 such an answer from the
 // TUN's DNS was dropped (msFwpDirection IN, reauthReason 1) by a filter of another
-// sublayer while ours permitted it. Here queries with fresh names go to the TUN's DNS
-// all the time, first with nothing changing (control), then while a harmless firewall
-// rule is added and deleted again and again. No answer may be lost in either, for Xray
-// and sing-box, with the kill switch off and on.
+// sublayer while ours permitted it, each time right after "connected", when Windows sets
+// up the new adapter (network profile, firewall). Here queries with fresh names go to the
+// TUN's DNS for 5 s from the moment "connected" comes, three connects in a row, then for
+// 10 s while the policy is changed on purpose (a firewall rule added and deleted, the
+// firewall's default policy set again, the TUN's network category switched). No answer may
+// be lost, for Xray and sing-box, with the kill switch off and on; a lost one names the
+// WFP filter that dropped it.
 func dnsReauthStep() {
 	if !expect(isAdmin(), "elevated", "TUN needs administrator rights: %v", isAdmin()) {
 		return
@@ -58,15 +61,36 @@ func dnsReauthStep() {
 				h.close()
 				continue
 			}
-			err = h.app.Connect(s.ID)
-			if st := h.app.GetStatus(); !expect(err == nil && st.State == model.StateOn, label+": connect (TUN)", "%v; %+v", err, st) {
-				dumpNet()
+			// Right after "connected": Windows sets up the new adapter (network profile,
+			// firewall), the moment the lost answers of the "DNS at once" checks fell in.
+			// Three connects, queries from the moment each one says "connected".
+			sentAll, lostAll, ok := 0, 0, true
+			for cycle := 1; cycle <= 3; cycle++ {
+				err = h.app.Connect(s.ID)
+				if st := h.app.GetStatus(); !expect(err == nil && st.State == model.StateOn, fmt.Sprintf("%s: connect %d (TUN)", label, cycle), "%v; %+v", err, st) {
+					dumpNet()
+					ok = false
+					break
+				}
+				sent, lost := dnsStorm(net.JoinHostPort(tunDNS(), "53"), 5*time.Second, nil)
+				sentAll += sent
+				lostAll += lost
+				if lost > 0 {
+					wfpDropReport(fmt.Sprintf("%s, after connect %d", label, cycle))
+				}
+				if cycle < 3 {
+					_ = h.app.Disconnect()
+					checkTunDown(phys, bound, fmt.Sprintf("%s after disconnect %d", label, cycle))
+				}
+			}
+			if !ok {
 				h.close()
 				continue
 			}
+			expect(lostAll == 0, label+": no DNS answer lost right after connecting", "%d of %d lost in 3 connects", lostAll, sentAll)
+			// The WFP policy changes while connected: a firewall rule added and deleted, the
+			// firewall's default policy set again, the TUN's network category switched.
 			dns := net.JoinHostPort(tunDNS(), "53")
-			sent, lost := dnsStorm(dns, 6*time.Second, nil)
-			expect(lost == 0, label+": control, no DNS answer lost", "%d of %d lost", lost, sent)
 			var toggles atomic.Int32
 			churn := func(stop <-chan struct{}) {
 				for i := 0; ; i++ {
@@ -75,20 +99,26 @@ func dnsReauthStep() {
 						return
 					default:
 					}
-					if i%2 == 0 {
+					switch i % 4 {
+					case 0:
 						_, _ = cmdOut("netsh", "advfirewall", "firewall", "add", "rule", "name="+rule, "dir=out", "action=allow", "protocol=UDP", "remoteport=9")
-					} else {
+					case 1:
+						_, _ = cmdOut("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound")
+					case 2:
 						_, _ = cmdOut("netsh", "advfirewall", "firewall", "delete", "rule", "name="+rule)
+					case 3:
+						cat := []string{"Private", "Public"}[(i/4)%2]
+						_, _ = ps(fmt.Sprintf("Set-NetConnectionProfile -InterfaceAlias '%s' -NetworkCategory %s -ErrorAction SilentlyContinue", tunName, cat))
 					}
 					toggles.Add(1)
-					time.Sleep(150 * time.Millisecond)
+					time.Sleep(100 * time.Millisecond)
 				}
 			}
-			sent, lost = dnsStorm(dns, 8*time.Second, churn)
-			if !expect(lost == 0, label+": no DNS answer lost while the WFP policy changes", "%d of %d lost, %d firewall rule changes", lost, sent, toggles.Load()) {
-				wfpDropReport(label)
+			sent, lost := dnsStorm(dns, 10*time.Second, churn)
+			if !expect(lost == 0, label+": no DNS answer lost while the WFP policy changes", "%d of %d lost, %d policy changes", lost, sent, toggles.Load()) {
+				wfpDropReport(label + ", policy changes")
 			} else {
-				logf("%s: %d queries, %d firewall rule changes, none lost", label, sent, toggles.Load())
+				logf("%s: %d queries, %d policy changes, none lost", label, sent, toggles.Load())
 			}
 			err = dnsQuery(bound, "8.8.8.8:53", "example.com")
 			expect(err != nil, label+": DNS leak still blocked after the changes", "UDP 53 bound to %s: %v", phys, err)
