@@ -119,6 +119,7 @@ var (
 	fieldFlags      = guid("632ce23b-5167-435c-86d7-e903684aa80c")
 	fieldApp        = guid("d78e1e87-8644-4ea5-9437-d809ecefc971")
 	fieldLocalIface = guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4") // FWPM_CONDITION_IP_LOCAL_INTERFACE
+	fieldLocalAddr  = guid("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957") // FWPM_CONDITION_IP_LOCAL_ADDRESS
 )
 
 var procAliasToLuid = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("ConvertInterfaceAliasToLuid")
@@ -151,15 +152,16 @@ type wfpGuard struct {
 	ids      []uint64
 	paths    []string
 	tunName  string
+	tunLocal []netip.Prefix
 	blocked  bool
 }
 
-func newWFPGuard(paths []string, tunName string) (*wfpGuard, error) {
+func newWFPGuard(paths []string, tunName string, tunLocal []netip.Prefix) (*wfpGuard, error) {
 	key, e := windows.GenerateGUID()
 	if e != nil {
 		return nil, e
 	}
-	g := &wfpGuard{sublayer: key, paths: paths, tunName: tunName}
+	g := &wfpGuard{sublayer: key, paths: paths, tunName: tunName, tunLocal: tunLocal}
 	name, _ := windows.UTF16PtrFromString("Luch network guard")
 	s := wfpSession{Flags: 1, Display: wfpDisplay{Name: name}} // FWPM_SESSION_FLAG_DYNAMIC
 	if e = wfpCall(wfpOpen, 0, 10, 0, uintptr(unsafe.Pointer(&s)), uintptr(unsafe.Pointer(&g.engine))); e != nil {
@@ -253,6 +255,17 @@ func (g *wfpGuard) Block() error {
 				return e
 			}
 		}
+		// Connections from the TUN's own addresses (FWP_V4_ADDR_MASK / FWP_V6_ADDR_MASK):
+		// they hold for an adapter the core creates after Block as well.
+		for _, prefix := range g.tunLocal {
+			if prefix.Addr().Is4() != (i < 2) {
+				continue
+			}
+			v, root := addrMask(prefix)
+			if e = g.add(layer, wfpPermit, []wfpCondition{{Field: fieldLocalAddr, Value: v}}, root); e != nil {
+				return e
+			}
+		}
 		// FWP_CONDITION_FLAG_IS_LOOPBACK=1; FWP_MATCH_FLAGS_ALL_SET=6.
 		if e = g.add(layer, wfpPermit, []wfpCondition{{Field: fieldFlags, Match: 6, Value: wfpValue{Type: 3, Value: 1}}}); e != nil {
 			return e
@@ -272,19 +285,7 @@ func (g *wfpGuard) Block() error {
 			networks = []string{"::1/128", "fc00::/7", "fe80::/10", "ff00::/8"}
 		}
 		for _, cidr := range networks {
-			prefix := netip.MustParsePrefix(cidr)
-			v := wfpValue{}
-			var root any
-			if i < 2 {
-				a := prefix.Addr().As4()
-				mask := &wfpV4Mask{Addr: binary.BigEndian.Uint32(a[:]), Mask: ^uint32(0) << uint(32-prefix.Bits())}
-				v = wfpValue{Type: 0x100, Value: uintptr(unsafe.Pointer(mask))}
-				root = mask
-			} else {
-				mask := &wfpV6Mask{Addr: prefix.Addr().As16(), Prefix: uint8(prefix.Bits())}
-				v = wfpValue{Type: 0x101, Value: uintptr(unsafe.Pointer(mask))}
-				root = mask
-			}
+			v, root := addrMask(netip.MustParsePrefix(cidr))
 			if e = g.add(layer, wfpPermit, []wfpCondition{{Field: fieldRemote, Value: v}}, root); e != nil {
 				return e
 			}
@@ -300,6 +301,19 @@ func (g *wfpGuard) Block() error {
 	g.blocked = true
 	return nil
 }
+
+// addrMask is a prefix as an FWP_V4_ADDR_MASK / FWP_V6_ADDR_MASK condition value; root is
+// the allocation the value points to (to pin).
+func addrMask(prefix netip.Prefix) (wfpValue, any) {
+	if prefix.Addr().Is4() {
+		a := prefix.Addr().As4()
+		mask := &wfpV4Mask{Addr: binary.BigEndian.Uint32(a[:]), Mask: ^uint32(0) << uint(32-prefix.Bits())}
+		return wfpValue{Type: 0x100, Value: uintptr(unsafe.Pointer(mask))}, mask
+	}
+	mask := &wfpV6Mask{Addr: prefix.Addr().As16(), Prefix: uint8(prefix.Bits())}
+	return wfpValue{Type: 0x101, Value: uintptr(unsafe.Pointer(mask))}, mask
+}
+
 func (g *wfpGuard) Unblock() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()

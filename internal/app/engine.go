@@ -177,7 +177,7 @@ func (a *App) Connect(serverID string) error {
 	if c.mode == "tun" {
 		c.bindIface = prober.DefaultInterface(tunName())
 		a.resolve.warm(ctx, a.servers(""))
-		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName()})
+		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tunPrefixes()})
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
 			cancel()
@@ -220,14 +220,23 @@ func (a *App) Connect(serverID string) error {
 		return fail(atStep(StepCore, err))
 	}
 	if c.mode == "tun" {
-		// The core runs and the server passed a real-traffic probe; now prove that traffic
-		// of ordinary programs really goes through the TUN (routes, DNS). If not within
-		// TunCheckTimeout, everything is rolled back (adapter, routes and filters go with
-		// the core and our WFP session) and the reason is shown.
+		// The core runs; now prove that traffic of ordinary programs really goes through
+		// the TUN adapter (it exists, its DNS answers, connections leave from its address).
+		// Until then the status is not "on". If not within TunCheckTimeout, everything is
+		// rolled back (adapter, routes and filters go with the core and our WFP session)
+		// and the reason is shown.
 		a.step(model.StateConnecting, StepCheck, "Проверяю, что трафик программ идёт через TUN")
 		if err := a.opt.TunCheck(ctx, a.opt.TunCheckTimeout); err != nil {
 			a.logf("app", "TUN не пропустил трафик, откатываю: %v", err)
 			return fail(atStep(StepCheck, fmt.Errorf("TUN поднялся, но трафик через него не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения; режим «Системный прокси» должен работать", int(a.opt.TunCheckTimeout.Seconds()), err)))
+		}
+		// A sing-box session with the kill switch is held closed by our own filters; they go
+		// on now that the adapter exists, and the tunnel must still carry traffic under them.
+		if a.sessionGuard(c) {
+			if err := a.opt.TunCheck(ctx, a.opt.TunCheckTimeout); err != nil {
+				a.logf("app", "kill switch закрыл и туннель, откатываю: %v", err)
+				return fail(atStep(StepCheck, fmt.Errorf("с включённым kill switch трафик через TUN не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения", int(a.opt.TunCheckTimeout.Seconds()), err)))
+			}
 		}
 	}
 	if c.mode == "proxy" {
@@ -778,6 +787,28 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 	if err := a.startOn(c, server); err != nil {
 		return err
 	}
+	if c.mode == "tun" {
+		// As in Connect: not "on", and with the kill switch the network not opened, before
+		// traffic really goes through the new adapter. Our filters let the TUN's own
+		// addresses through, so this check works while the switch is closed.
+		a.step(model.StateSwitching, StepCheck, "Проверяю, что трафик программ идёт через TUN")
+		if err := a.opt.TunCheck(c.ctx, a.opt.TunCheckTimeout); err != nil {
+			c.mu.Lock()
+			inst, st, sb := c.inst, c.stats, c.sb
+			c.inst, c.stats, c.sb = nil, nil, nil
+			c.mu.Unlock()
+			if st != nil {
+				st.Close()
+			}
+			if inst != nil {
+				_ = inst.Stop()
+			}
+			if sb != nil {
+				_ = sb.inst.Stop()
+			}
+			return fmt.Errorf("TUN после перезапуска ядра не пропустил трафик за %d с: %w", int(a.opt.TunCheckTimeout.Seconds()), err)
+		}
+	}
 	a.unblock(c)
 	a.setStatus(func(s *model.Status) {
 		s.State = model.StateOn
@@ -806,20 +837,23 @@ func (a *App) block(c *connection) {
 }
 
 func (a *App) unblock(c *connection) {
-	if c.elev != nil {
+	// A sing-box session with the kill switch keeps our filters closed (never opened in
+	// between, so no gap); everything else opens.
+	if !a.sessionGuard(c) && c.elev != nil {
 		_ = c.elev.Guard().Unblock()
 	}
-	a.sessionGuard(c)
 	a.setStatus(func(s *model.Status) { s.NetBlocked = false })
 }
 
 // sessionGuard: with the kill switch on in TUN, Xray's own "all" leak filter keeps every
 // program but xray.exe inside the tunnel. For a sing-box server that filter would also shut
 // out sing-box.exe, so xrayconf leaves it off and our filters (which let xray.exe,
-// sing-box.exe and the TUN adapter through) hold the network closed instead.
-func (a *App) sessionGuard(c *connection) {
+// sing-box.exe and the TUN's own addresses through) hold the network closed instead.
+// Reports whether it holds them closed. 0.3.0 only did this after a server switch, never
+// on Connect: a sing-box session with the kill switch on was open to bypassing programs.
+func (a *App) sessionGuard(c *connection) bool {
 	if c.elev == nil {
-		return
+		return false
 	}
 	a.mu.Lock()
 	ks := a.st.Settings.KillSwitch
@@ -827,11 +861,14 @@ func (a *App) sessionGuard(c *connection) {
 	c.mu.Lock()
 	sing := c.sb != nil
 	c.mu.Unlock()
-	if ks && sing {
-		if err := c.elev.Guard().Block(); err != nil {
-			a.logf("app", "kill switch для sing-box: не удалось закрыть сеть вне туннеля: %v", err)
-		}
+	if !ks || !sing || c.mode != "tun" {
+		return false
 	}
+	if err := c.elev.Guard().Block(); err != nil {
+		a.logf("app", "kill switch для sing-box: не удалось закрыть сеть вне туннеля: %v", err)
+		return false
+	}
+	return true
 }
 
 // watch reacts to the core exiting on its own.

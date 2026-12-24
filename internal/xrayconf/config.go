@@ -17,6 +17,16 @@ import (
 	"luch/internal/routing"
 )
 
+// TUN addressing. The adapter takes TunAddr4/TunAddr6; the DNS servers are on-link peers in
+// the same /30 and /126, so queries to them can only go through the adapter. internal/app
+// checks traffic against these after connecting, the kill switch lets them through.
+const (
+	TunAddr4 = "172.19.0.1/30"
+	TunAddr6 = "fdfe:dcba:9876::1/126"
+	TunDNS4  = "172.19.0.2"
+	TunDNS6  = "fdfe:dcba:9876::2"
+)
+
 type Input struct {
 	Server    model.Server
 	Settings  model.Settings
@@ -179,11 +189,11 @@ func Build(in Input) ([]byte, error) {
 		}
 		settings := map[string]any{
 			"name": name, "mtu": 1500,
-			"gateway": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+			"gateway": []string{TunAddr4, TunAddr6},
 			// DNS must be an on-link peer, not the address assigned to our
 			// own adapter: Windows would deliver the latter to loopback,
 			// bypassing Wintun entirely.
-			"dns":                    []string{"172.19.0.2", "fdfe:dcba:9876::2"},
+			"dns":                    []string{TunDNS4, TunDNS6},
 			"autoSystemRoutingTable": []string{"0.0.0.0/0", "::/0"},
 			"autoOutboundsInterface": "auto",
 			"autoSystemWfpBlockLeak": []string{"dns", "misconfigtun"},

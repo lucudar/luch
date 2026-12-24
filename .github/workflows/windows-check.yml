@@ -23,7 +23,7 @@ env:
 jobs:
   check:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     defaults:
       run:
         shell: pwsh
@@ -43,7 +43,7 @@ jobs:
         timeout-minutes: 5
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force core, server-core | Out-Null
+          New-Item -ItemType Directory -Force core | Out-Null
           $base = "https://github.com/XTLS/Xray-core/releases/download/$env:XRAY_TAG/Xray-windows-64.zip"
           Invoke-WebRequest $base -OutFile xray.zip
           Invoke-WebRequest "$base.dgst" -OutFile xray.zip.dgst
@@ -56,11 +56,10 @@ jobs:
           $got = (Get-FileHash sb.zip -Algorithm SHA256).Hash.ToLower()
           if ($env:SINGBOX_SHA256 -ne $got) { throw "sing-box checksum $got != $env:SINGBOX_SHA256" }
           Expand-Archive sb.zip -DestinationPath sb -Force
-          foreach ($d in 'core','server-core') {
-            Copy-Item xray/xray.exe, xray/wintun.dll $d
-            Copy-Item "sb/sing-box-$env:SINGBOX_VERSION-windows-amd64/sing-box.exe" $d
-          }
-          Get-ChildItem core, server-core
+          # The test servers run from the client's own core files (see cmd/wincheck testServer).
+          Copy-Item xray/xray.exe, xray/wintun.dll core
+          Copy-Item "sb/sing-box-$env:SINGBOX_VERSION-windows-amd64/sing-box.exe" core
+          Get-ChildItem core
 
       - name: Build Luch.exe and wincheck.exe
         timeout-minutes: 10
@@ -85,25 +84,25 @@ jobs:
         if: always() && contains(github.event.inputs.steps, 'schtasks')
         timeout-minutes: 3
         continue-on-error: true
-        run: ./wincheck.exe -step schtasks -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 150s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step schtasks -core "$PWD/app/core" -out wincheck-out -deadline 150s; exit $LASTEXITCODE
 
       - name: System proxy
         if: always() && contains(github.event.inputs.steps, 'proxy')
         timeout-minutes: 4
         continue-on-error: true
-        run: ./wincheck.exe -step proxy -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step proxy -core "$PWD/app/core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
 
       - name: TUN through Xray
         if: always() && contains(github.event.inputs.steps, 'tun-xray')
-        timeout-minutes: 6
+        timeout-minutes: 9
         continue-on-error: true
-        run: ./wincheck.exe -step tun-xray -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tun-xray -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: TUN through sing-box
         if: always() && contains(github.event.inputs.steps, 'tun-singbox')
-        timeout-minutes: 6
+        timeout-minutes: 9
         continue-on-error: true
-        run: ./wincheck.exe -step tun-singbox -core "$PWD/app/core" -server-core "$PWD/server-core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tun-singbox -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')

@@ -222,6 +222,17 @@ func killPID(pid uint32) error {
 	return windows.TerminateProcess(h, 9)
 }
 
+// alive: the process has not exited.
+func alive(pid uint32) bool {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	return windows.GetExitCodeProcess(h, &code) == nil && code == 259 // STILL_ACTIVE
+}
+
 func adapterExists(name string) bool {
 	_, err := net.InterfaceByName(name)
 	return err == nil

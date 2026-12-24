@@ -52,10 +52,28 @@ func freeUDPPort() int {
 }
 
 // testServer is a server process of ours with an access log.
+//
+// It runs from the client's own core file (-core): a real server is on another machine, but
+// here it shares the runner with the client, and with the kill switch on, the client's WFP
+// filters (Xray's "all" leak filter, our own guard) let only the client's core files out.
+// A server started from a copy elsewhere had its outbound connections refused there
+// ("An attempt was made to access a socket in a way forbidden by its access permissions" in
+// its error.log, run 51633342801), which looked like a broken tunnel. Same file, same WFP
+// app identity. The checks that prove the switch closes (other programs, wincheck itself)
+// are unaffected.
 type testServer struct {
 	cmd  *exec.Cmd
 	log  string
 	link string
+}
+
+func (s *testServer) pid() uint32 { return uint32(s.cmd.Process.Pid) }
+
+// logSize marks the server's log now; sawAfter looks only at what came after.
+func (s *testServer) logSize() int { b, _ := os.ReadFile(s.log); return len(b) }
+func (s *testServer) sawAfter(mark int, sub string) bool {
+	b, _ := os.ReadFile(s.log)
+	return len(b) > mark && strings.Contains(string(b[mark:]), sub)
 }
 
 func (s *testServer) saw(sub string) bool {
@@ -80,7 +98,7 @@ func startXrayServer(phys string, ip netip.Addr) *testServer {
 	b, _ := json.MarshalIndent(cfg, "", " ")
 	path := filepath.Join(dir, "config.json")
 	_ = os.WriteFile(path, b, 0o600)
-	cmd := exec.Command(filepath.Join(*srvCore, "xray.exe"), "run", "-c", path)
+	cmd := exec.Command(filepath.Join(*coreDir, "xray.exe"), "run", "-c", path)
 	out, _ := os.Create(filepath.Join(dir, "stdout.log"))
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
@@ -127,7 +145,7 @@ func startSingServer(phys string, ip netip.Addr) *testServer {
 	b, _ := json.MarshalIndent(cfg, "", " ")
 	path := filepath.Join(dir, "config.json")
 	_ = os.WriteFile(path, b, 0o600)
-	cmd := exec.Command(filepath.Join(*srvCore, "sing-box.exe"), "run", "-c", path)
+	cmd := exec.Command(filepath.Join(*coreDir, "sing-box.exe"), "run", "-c", path)
 	out, _ := os.Create(filepath.Join(dir, "stdout.log"))
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
@@ -228,7 +246,12 @@ func proxyStep() {
 	// Core killed, binary gone so it cannot come back: without the kill switch the proxy
 	// must be restored at once.
 	coreExe := filepath.Join(*coreDir, "xray.exe")
-	pids := children("xray.exe")
+	var pids []uint32
+	for _, p := range children("xray.exe") {
+		if p != srv.pid() { // the test server is a child of ours too
+			pids = append(pids, p)
+		}
+	}
 	_ = os.Rename(coreExe, coreExe+".off")
 	atCleanup(func() { _ = os.Rename(coreExe+".off", coreExe) })
 	for _, p := range pids {
@@ -259,10 +282,6 @@ func proxyFrom(v string) *url.URL {
 }
 
 func tunStep(sing bool) {
-	name := "tun-xray"
-	if sing {
-		name = "tun-singbox"
-	}
 	if !expect(isAdmin(), "elevated", "TUN needs administrator rights: %v", isAdmin()) {
 		return
 	}
@@ -287,6 +306,16 @@ func tunStep(sing bool) {
 	} else {
 		srv = startXrayServer(phys, ip)
 	}
+	// The client's core processes: children of ours with that name, not the test server.
+	clientCores := func() []uint32 {
+		var out []uint32
+		for _, p := range children(coreName) {
+			if p != srv.pid() {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
 	h := newHarness("tun", false)
 	s, err := h.importLink(srv.link)
 	if !expect(err == nil, "import link", "%v", err) {
@@ -297,6 +326,7 @@ func tunStep(sing bool) {
 		expect(s.Core == model.CoreSingbox, "server uses sing-box", "core %q", s.Core)
 	}
 	t0 := time.Now()
+	mark := srv.logSize()
 	err = h.app.Connect(s.ID)
 	st := h.app.GetStatus()
 	if !expect(err == nil && st.State == model.StateOn, "connect (TUN)", "%v; status %+v", err, st) {
@@ -304,31 +334,32 @@ func tunStep(sing bool) {
 		return
 	}
 	logf("connected in %s", time.Since(t0).Round(time.Millisecond))
+	// The engine's own TUN check went through the server before "connected".
+	expect(waitFor(3*time.Second, func() bool { return srv.logSize() > mark }), "engine's check reached the test server before connected", "server log grew by %d bytes", srv.logSize()-mark)
 	checkTunUp(srv, phys, bound, sing)
-	if sing {
-		expect(len(children("sing-box.exe")) == 1, "sing-box runs as our child", "children: %v", children("sing-box.exe"))
-	}
+	expect(len(clientCores()) == 1, "client core runs as our child", "%s children besides the test server (pid %d): %v", coreName, srv.pid(), clientCores())
 
-	// Kill switch on: reconnects; normal traffic still goes through the TUN, programs that
+	// Kill switch on: reconnects; normal traffic goes through the TUN at once, programs that
 	// bind to the physical adapter are stopped.
+	n := h.onCount()
 	h.setKillSwitch(true)
-	st, ok := h.waitStatus(60*time.Second, func(s model.Status) bool { return s.State == model.StateOn && adapterExists(tunName) })
-	if expect(ok, "reconnect with kill switch", "%+v", st) {
-		time.Sleep(2 * time.Second)
-		_, local, err := fetch(targetIP, nil, nil)
-		expect(err == nil && inTunNet(local), "kill switch on: traffic via TUN", "local %s, %v", local, err)
+	if _, ok := h.waitOn(n, 60*time.Second); expect(ok, "reconnect with kill switch", "%+v", h.app.GetStatus()) {
+		tunNow(srv, "kill switch on")
 		_, _, err = fetch(targetIP, nil, bound)
 		expect(err != nil, "kill switch on: bypass blocked", "HTTPS bound to %s: %v", phys, err)
+		err = dnsQuery(bound, "8.8.8.8:53", "example.com")
+		expect(err != nil, "kill switch on: DNS bypass blocked", "UDP 53 bound to %s: %v", phys, err)
 	}
-	// Core killed and unable to restart: the network stays closed.
+	// Client core killed and unable to restart: the network stays closed. The test server
+	// keeps running (0.3.0's check killed it too, so the next connect had no server).
 	exe := filepath.Join(*coreDir, coreName)
-	pids := children(coreName)
+	pids := clientCores()
 	_ = os.Rename(exe, exe+".off")
 	atCleanup(func() { _ = os.Rename(exe+".off", exe) })
 	for _, p := range pids {
 		_ = killPID(p)
 	}
-	st, ok = h.waitStatus(10*time.Second, func(s model.Status) bool { return s.NetBlocked })
+	st, ok := h.waitStatus(10*time.Second, func(s model.Status) bool { return s.NetBlocked })
 	expect(ok, "kill switch closes the network after crash", "status %+v", st)
 	time.Sleep(time.Second)
 	_, _, err = fetch(targetIP, nil, nil)
@@ -340,21 +371,59 @@ func tunStep(sing bool) {
 	st = h.app.GetStatus()
 	expect(st.State == model.StateOff && !st.NetBlocked, "disconnect opens the network", "%+v", st)
 	checkTunDown(phys, bound, "after kill switch + disconnect")
+	expect(alive(srv.pid()), "test server still running", "pid %d", srv.pid())
 
 	// Kill switch off: crash restores the network at once and the engine reconnects.
 	h.setKillSwitch(false)
 	if err := h.app.Connect(s.ID); expect(err == nil, "connect again", "%v", err) {
-		for _, p := range children(coreName) {
+		tunNow(srv, "connect again")
+		for _, p := range clientCores() {
 			_ = killPID(p)
 		}
+		n := h.onCount()
 		works := waitFor(15*time.Second, func() bool { _, _, e := fetch(targetIP, nil, nil); return e == nil })
 		expect(works, "crash without kill switch: internet keeps working", "")
-		st, ok = h.waitStatus(30*time.Second, func(s model.Status) bool { return s.State == model.StateOn && adapterExists(tunName) })
-		expect(ok, "engine restarts the core", "%+v", st)
+		_, ok := h.waitOn(n, 30*time.Second)
+		expect(ok, "engine restarts the core", "%+v", h.app.GetStatus())
+		if ok {
+			tunNow(srv, "after restart")
+		}
 	}
 	_ = h.app.Disconnect()
 	checkTunDown(phys, bound, "after disconnect")
-	_ = name
+
+	// Several connect/disconnect cycles in a row: each one up with traffic in the tunnel at
+	// once, each one fully down; the last two with the kill switch.
+	for i := 1; i <= 4; i++ {
+		ks := i > 2
+		h.setKillSwitch(ks)
+		when := fmt.Sprintf("cycle %d (kill switch %v)", i, ks)
+		if err := h.app.Connect(s.ID); !expect(err == nil && h.app.GetStatus().State == model.StateOn, "connect, "+when, "%v", err) {
+			dumpNet()
+			_ = h.app.Disconnect()
+			continue
+		}
+		tunNow(srv, when)
+		if ks {
+			_, _, err := fetch(targetIP, nil, bound)
+			expect(err != nil, "bypass blocked, "+when, "HTTPS bound to %s: %v", phys, err)
+		}
+		_ = h.app.Disconnect()
+		checkTunDown(phys, bound, "after "+when)
+	}
+	h.checkOnOrder("(" + strings.TrimSuffix(coreName, ".exe") + ")")
+}
+
+// tunNow checks right away, with no waiting, that traffic goes through the tunnel: called
+// as soon as the engine says "connected".
+func tunNow(srv *testServer, when string) {
+	expect(adapterExists(tunName), "adapter present, "+when, "adapter %q", tunName)
+	mark := srv.logSize()
+	_, local, err := fetch(targetIP, nil, nil)
+	expect(err == nil && inTunNet(local), "HTTPS through TUN at once, "+when, "local %s, %v", local, err)
+	expect(waitFor(3*time.Second, func() bool { return srv.sawAfter(mark, "1.1.1.1") }), "test server saw it, "+when, "")
+	err = dnsQuery(&net.Dialer{Timeout: 4 * time.Second}, "172.19.0.2:53", "example.com")
+	expect(err == nil, "DNS through TUN at once, "+when, "%v", err)
 }
 
 func checkTunUp(srv *testServer, phys string, bound *net.Dialer, sing bool) {

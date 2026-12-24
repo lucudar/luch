@@ -13,6 +13,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"net/netip"
 )
 
 // Options say what the kill switch lets through.
@@ -23,6 +24,11 @@ type Options struct {
 	// TunName is the TUN adapter; while it exists, traffic through it stays allowed, so a
 	// closed switch during a sing-box session still lets the tunnel work.
 	TunName string
+	// TunLocal are the TUN adapter's own address prefixes. Connections from these addresses
+	// go through the adapter (Windows' strong host model), so they stay allowed even when
+	// the core recreates the adapter while the switch is closed (TunName's LUID is read once,
+	// at Block, and a new adapter may get a new one).
+	TunLocal []netip.Prefix
 }
 
 // Guard is the kill switch: Block closes the network for everything except loopback, the

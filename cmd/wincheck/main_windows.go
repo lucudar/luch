@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,6 @@ import (
 var (
 	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|window|cleanup|marker")
 	coreDir  = flag.String("core", "", "folder with xray.exe, wintun.dll, sing-box.exe used by the client")
-	srvCore  = flag.String("server-core", "", "folder with xray.exe and sing-box.exe for the test servers (a copy)")
 	outDir   = flag.String("out", "wincheck-out", "logs and results")
 	exePath  = flag.String("exe", "", "Luch.exe (window step)")
 	deadline = flag.Duration("deadline", 4*time.Minute, "hard limit for this step")
@@ -151,12 +151,67 @@ func main() {
 type harness struct {
 	app      *app.App
 	dataDir  string
+	mode     string
 	mu       sync.Mutex
 	statuses []model.Status
+	// ons: one entry per move of the status to "on". In TUN mode each is probed at that
+	// very moment, inside the status event: the adapter must exist and a fresh connection
+	// must already leave from the TUN address ("connected" not before traffic goes
+	// through the adapter).
+	ons []onProbe
+}
+
+type onProbe struct {
+	at      time.Time
+	adapter bool
+	local   string
+	err     error
+}
+
+// probeOn is called inside the engine's status event, before the engine goes on.
+func probeOn() onProbe {
+	p := onProbe{at: time.Now(), adapter: adapterExists(tunName)}
+	d := net.Dialer{Timeout: 3 * time.Second}
+	c, err := d.Dial("tcp4", "1.1.1.1:443")
+	if err != nil {
+		p.err = err
+		return p
+	}
+	p.local = c.LocalAddr().String()
+	c.Close()
+	return p
+}
+
+// onCount is the number of moves to "on" so far.
+func (h *harness) onCount() int { h.mu.Lock(); defer h.mu.Unlock(); return len(h.ons) }
+
+// waitOn waits for a move to "on" after the first prev ones and returns its probe.
+func (h *harness) waitOn(prev int, d time.Duration) (onProbe, bool) {
+	ok := waitFor(d, func() bool { return h.onCount() > prev && h.app.GetStatus().State == model.StateOn })
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !ok || len(h.ons) <= prev {
+		return onProbe{}, false
+	}
+	return h.ons[len(h.ons)-1], true
+}
+
+// checkOnOrder: every "connected" so far came with the adapter up and traffic in it.
+func (h *harness) checkOnOrder(when string) {
+	h.mu.Lock()
+	ons := append([]onProbe(nil), h.ons...)
+	h.mu.Unlock()
+	bad := []string{}
+	for i, p := range ons {
+		if !p.adapter || p.err != nil || !inTunNet(p.local) {
+			bad = append(bad, fmt.Sprintf("#%d at %s: adapter %v, local %q, %v", i+1, p.at.Format("15:04:05.000"), p.adapter, p.local, p.err))
+		}
+	}
+	expect(len(ons) > 0 && len(bad) == 0, "connected only with traffic through the adapter "+when, "%d times connected; wrong: %s", len(ons), strings.Join(bad, "; "))
 }
 
 func newHarness(mode string, killSwitch bool) *harness {
-	h := &harness{}
+	h := &harness{mode: mode}
 	dir, err := os.MkdirTemp("", "luch-check-*")
 	if err != nil {
 		panic(err)
@@ -171,8 +226,22 @@ func newHarness(mode string, killSwitch bool) *harness {
 			switch v := data.(type) {
 			case model.Status:
 				h.mu.Lock()
+				prev := ""
+				if n := len(h.statuses); n > 0 {
+					prev = h.statuses[n-1].State
+				}
 				h.statuses = append(h.statuses, v)
 				h.mu.Unlock()
+				if v.State == model.StateOn && prev != model.StateOn {
+					p := onProbe{at: time.Now()}
+					if h.mode == "tun" {
+						p = probeOn()
+						logf("status on: adapter %v, new connection from %q %v", p.adapter, p.local, p.err)
+					}
+					h.mu.Lock()
+					h.ons = append(h.ons, p)
+					h.mu.Unlock()
+				}
 			case string:
 				if ev == app.EventLog {
 					logf("  engine: %s", v)
