@@ -135,11 +135,11 @@ func x25519() (priv, pub string, err error) {
 			continue
 		}
 		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
-		switch k {
-		case "privatekey", "private key":
+		switch {
+		case k == "privatekey" || k == "private key":
 			priv = v
-		case "password", "public key", "publickey":
-			pub = v
+		case strings.Contains(k, "publickey") || strings.Contains(k, "public key") || k == "password":
+			pub = v // 26.x prints "Password (PublicKey): ..."
 		}
 	}
 	if priv == "" || pub == "" {
