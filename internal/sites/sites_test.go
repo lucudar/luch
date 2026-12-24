@@ -69,6 +69,12 @@ func TestFailures(t *testing.T) {
 	go func() {
 		c, e := reset.Accept()
 		if e == nil {
+			// Reset only after the ClientHello has arrived: a reset right after accept can
+			// beat the client's dial, and then the dial itself fails, which is an honest
+			// "down", not the blocked TLS handshake this case is about.
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			hdr := make([]byte, 5)
+			_, _ = io.ReadFull(c, hdr)
 			if tcp, ok := c.(*net.TCPConn); ok {
 				_ = tcp.SetLinger(0)
 			}
