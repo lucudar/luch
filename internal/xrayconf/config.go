@@ -39,9 +39,15 @@ type Input struct {
 	GeoDir    string
 	TunName   string
 	LogPath   string
-	// ServerIP is captured before TUN changes DNS. It is a routing exception
-	// for the second core, not an instruction to change TLS identity.
+	// ServerIP is the primary endpoint IP captured before TUN changes DNS.
+	// Xray dials it without changing the original TLS/HTTP identity. For a
+	// second-core bridge it remains only a TUN routing exception.
 	ServerIP string
+	// ServerIPs maps original dial hostnames to resolved IPs, including
+	// separate XHTTP download endpoints and full-config detours. Missing names
+	// are left unchanged; an unrelated download host never uses ServerIP.
+	// Only ASCII case and a terminal DNS dot are equivalent, not subdomains.
+	ServerIPs map[string]string
 }
 
 // Build does not start Xray. With GeoDir set, the caller must also set
@@ -99,6 +105,10 @@ func Build(in Input) ([]byte, error) {
 		}
 	}
 	outbounds, selected, err := providerOutbounds(in.Server)
+	if err != nil {
+		return nil, err
+	}
+	endpointIPs, err := bindServerIPs(in, outbounds, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +236,9 @@ func Build(in Input) ([]byte, error) {
 				return nil, errors.New("неверный заранее разрешённый адрес сервера")
 			}
 			rules = append(rules, map[string]any{"type": "field", "ip": []string{ip.Unmap().String()}, "outboundTag": routing.DirectTag})
+		}
+		for _, ip := range endpointIPs {
+			rules = append(rules, map[string]any{"type": "field", "ip": []string{ip}, "outboundTag": routing.DirectTag})
 		}
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"luch-tun"}, "port": "53", "outboundTag": "luch-dns-out"})
 	}
