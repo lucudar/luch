@@ -83,6 +83,13 @@ sing-box outbound alone cannot prove that a pin/mask was not lost. Refresh the
 source subscription (or re-import an offline link) with the new parser rather
 than blindly clearing the historical generic Unsupported reason.
 
+The opt-in `xrayconf.TestLocalProviderHysteriaHopping` uses two loopback UDP
+forwarders sharing one upstream socket. For `fm` alone and `security+fp+fm`
+it verifies traffic for longer than the five-second interval, packet/response
+counters on both advertised ports, complete payloads and failure after the
+VPN server stops. The shorter single-port fixtures prove parameter fidelity,
+not a port change. These Linux proxy tests do not establish Windows TUN/WFP.
+
 ## Outbound seam and security
 
 - `Core:"xray"` + `Outbound` uses the pinned **Xray v26.12.22** flat settings.
