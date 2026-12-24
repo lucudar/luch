@@ -155,9 +155,9 @@ func schtasksStep() {
 	// 1. The 0.2.0 definition (UTF-8 bytes, encoding="UTF-8") is refused by schtasks.
 	err := elevate.CreateTaskRaw(`\LuchCheck\Old020`, elevate.Old020TaskXML(exe, sid))
 	if err != nil {
-		pass("0.2.0 XML refused", "schtasks refused the 0.2.0 task XML as reported on Mentor's PC: %v", err)
+		pass("0.2.0 XML refused", "schtasks refused the 0.2.0 task XML as reported from a real PC: %v", err)
 	} else {
-		fail("0.2.0 XML refused", "schtasks ACCEPTED the 0.2.0 UTF-8 XML here, so the encoding is not what broke TUN setup on Mentor's PC")
+		fail("0.2.0 XML refused", "schtasks ACCEPTED the 0.2.0 UTF-8 XML here, so the encoding is not what broke TUN setup on that PC")
 	}
 	// 2. The 0.3.0 definition (UTF-16 LE with BOM) is accepted and reads back the same.
 	spec := elevate.TaskSpec{Name: `\LuchCheck\App`, Exe: exe, Args: "--from-task", SID: sid}

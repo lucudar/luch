@@ -1,6 +1,6 @@
 # Real-Windows proof for what Linux and Wine cannot show: scheduled tasks, TUN through
 # Wintun (routes, DNS, IPv6, WFP), kill switch, system proxy and the WebView2 window.
-# Manual only (private repository, limited minutes). The runner is elevated, so the UAC
+# Manual only. The runner is elevated, so the UAC
 # prompt, the person's "Yes/No" and the restart from a normal window are NOT covered here.
 name: windows-check
 
