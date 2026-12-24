@@ -37,6 +37,11 @@ func hysteriaMetadata(q url.Values, known map[string]bool) (notes []string, badK
 		if lower == "ca" {
 			return notes, key
 		}
+		for _, control := range []string{"enable", "disable", "initial", "min", "max", "idle", "keepalive", "receive", "recv", "send", "timeout", "connect", "connection", "stream", "window", "heartbeat", "fragment", "rate", "retry", "rtt", "zero", "ack", "fec", "fast"} {
+			if strings.HasPrefix(lower, control) {
+				return notes, key
+			}
+		}
 		for _, sensitive := range []string{"tls", "cert", "pin", "sni", "peer", "obfs", "mask", "fm", "port", "hop", "auth", "password", "security", "insecure", "allow", "skip", "verify", "verification", "validation", "key", "host", "mode", "cipher", "token", "secret", "flow", "padding", "bandwidth", "speed", "brutal", "realm", "encryption", "network", "transport", "type", "protocol", "alpn", "fp", "fingerprint", "ech", "vcn", "up", "down", "bbr", "udp", "tcp", "quic", "server", "mux", "multiplex", "mtu", "congestion", "minpacket", "maxpacket"} {
 			if strings.HasPrefix(lower, sensitive) {
 				return notes, key

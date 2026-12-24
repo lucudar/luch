@@ -203,6 +203,11 @@ func TestHysteriaInvalidParameterNames(t *testing.T) {
 		{"hy2://password@example.test:443?ca=secret-value", "ca"},
 		{"hysteria://password@example.test:443?verification-mode=secret-value", "verification-mode"},
 		{"hy2://password@example.test:443?minPacketSize=512", "minPacketSize"},
+		{"hy2://password@example.test:443?disable_sni=true", "disable_sni"},
+		{"hysteria://password@example.test:443?enable_tls=false", "enable_tls"},
+		{"hy2://password@example.test:443?connectionReceiveWindow=1024", "connectionReceiveWindow"},
+		{"hy2://password@example.test:443?keepalive=30", "keepalive"},
+		{"hysteria://password@example.test:443?fragment=1", "fragment"},
 	} {
 		s := one(t, test.text)
 		if !strings.HasPrefix(s.Unsupported, "Параметр "+test.key+":") ||
