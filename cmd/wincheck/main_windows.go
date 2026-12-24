@@ -98,6 +98,10 @@ func main() {
 	if *step == "marker" {
 		os.Exit(markerStep())
 	}
+	// Absolute: cores resolve relative paths (certificates) against their own folder.
+	if abs, err := filepath.Abs(*outDir); err == nil {
+		*outDir = abs
+	}
 	_ = os.MkdirAll(*outDir, 0o755)
 	lf, err := os.OpenFile(filepath.Join(*outDir, *step+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {

@@ -208,6 +208,10 @@ func startBenchServer(kind, phys string, ip netip.Addr, back *bulkServer) (*benc
 		}
 		return err == nil
 	})
+	if !alive(uint32(cmd.Process.Pid)) {
+		b, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
+		return nil, fmt.Errorf("server exited: %s", oneLine(string(b)))
+	}
 	link := fmt.Sprintf("vless://%s@%s:%d?%s#%s", testUUID, ip, port, q.Encode(), url.PathEscape("Bench "+kind))
 	return &benchServer{testServer: &testServer{cmd: cmd, log: filepath.Join(dir, "access.log"), link: link}, port: port, name: kind}, nil
 }

@@ -59,6 +59,10 @@ func startHy2Server(phys string, ip netip.Addr) (*testServer, error) {
 	}
 	atCleanup(func() { _ = cmd.Process.Kill(); out.Close() })
 	time.Sleep(2 * time.Second)
+	if !alive(uint32(cmd.Process.Pid)) {
+		b, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
+		return nil, fmt.Errorf("server exited: %s", oneLine(string(b)))
+	}
 	q := url.Values{"security": {"tls"}, "fp": {"chrome"}, "sni": {"luch.test"}, "pinSHA256": {hex.EncodeToString(leaf[:])}}
 	link := fmt.Sprintf("hy2://%s@%s:%d?%s#%s", pass, ip, port, q.Encode(), url.PathEscape("Проверка Hysteria2 (3x-ui)"))
 	return &testServer{cmd: cmd, log: access, link: link}, nil
