@@ -358,23 +358,60 @@ func TestServerIP033NoBindingBridgeAndValidation(t *testing.T) {
 }
 
 func TestServerIP033TunExceptions(t *testing.T) {
-	in := ip033Input(t, "xhttp", "tls")
-	in.Settings.Mode = "tun"
-	in.ServerIP = "192.0.2.7"
-	in.ServerIPs = map[string]string{in.Server.Address: in.ServerIP}
-	out := ip033Object(t, in.Server.Outbound)
-	out["streamSettings"].(map[string]any)["xhttpSettings"] = map[string]any{"downloadSettings": map[string]any{"address": "down.example.invalid", "network": "xhttp", "port": 8443}}
-	in.Server.Outbound = ip033JSON(t, out)
-	in.ServerIPs["down.example.invalid"] = "2001:db8::9"
-	rules := ip033Build(t, in)["routing"].(map[string]any)["rules"].([]any)
-	for index, key := range []string{"domain", "ip", "ip"} {
-		if rules[index].(map[string]any)["outboundTag"] != routing.DirectTag || len(rules[index].(map[string]any)[key].([]any)) != 1 {
-			t.Fatal("endpoint exception precedence lost")
+	for _, core := range []string{"", model.CoreXray} {
+		t.Run("domain/"+core, func(t *testing.T) {
+			in := ip033Input(t, "xhttp", "tls")
+			in.Server.Core = core
+			in.Settings.Mode = "tun"
+			in.ServerIP = "192.0.2.7"
+			in.ServerIPs = map[string]string{in.Server.Address: in.ServerIP, "down.example.invalid": "2001:db8::9"}
+			out := ip033Object(t, in.Server.Outbound)
+			out["streamSettings"].(map[string]any)["xhttpSettings"] = map[string]any{"downloadSettings": map[string]any{"address": "down.example.invalid", "network": "xhttp", "port": 8443}}
+			in.Server.Outbound = ip033JSON(t, out)
+			rules := ip033Build(t, in)["routing"].(map[string]any)["rules"].([]any)
+			if rules[0].(map[string]any)["domain"].([]any)[0] != "full:"+in.Server.Address ||
+				rules[0].(map[string]any)["outboundTag"] != routing.DirectTag ||
+				rules[1].(map[string]any)["outboundTag"] != "luch-dns-out" {
+				t.Fatal("original domain exception or DNS priority lost")
+			}
+			for _, raw := range rules {
+				rule := raw.(map[string]any)
+				ips, _ := rule["ip"].([]any)
+				for _, ip := range ips {
+					if ip == in.ServerIP || ip == "2001:db8::9" {
+						t.Fatal("resolved domain endpoint must not bypass unrelated site policy")
+					}
+				}
+			}
+		})
+	}
+	for _, core := range []string{"", model.CoreXray, model.CoreSingbox} {
+		t.Run("literal/"+core, func(t *testing.T) {
+			in := ip033Input(t, "tcp", "none")
+			in.Server.Core = core
+			in.Server.Address = "192.0.2.19"
+			in.Settings.Mode = "tun"
+			in.ServerIP = "192.0.2.7"
+			rules := ip033Build(t, in)["routing"].(map[string]any)["rules"].([]any)
+			if rules[0].(map[string]any)["ip"].([]any)[0] != in.Server.Address ||
+				rules[1].(map[string]any)["ip"].([]any)[0] != in.ServerIP ||
+				rules[2].(map[string]any)["outboundTag"] != "luch-dns-out" {
+				t.Fatal("literal endpoint legacy exceptions changed")
+			}
+		})
+	}
+	t.Run("singbox-domain", func(t *testing.T) {
+		in := ip033Input(t, "tcp", "none")
+		in.Server.Core = model.CoreSingbox
+		in.Settings.Mode = "tun"
+		in.ServerIP = "192.0.2.7"
+		rules := ip033Build(t, in)["routing"].(map[string]any)["rules"].([]any)
+		if rules[0].(map[string]any)["domain"].([]any)[0] != "full:"+in.Server.Address ||
+			rules[1].(map[string]any)["ip"].([]any)[0] != in.ServerIP ||
+			rules[2].(map[string]any)["outboundTag"] != "luch-dns-out" {
+			t.Fatal("sing-box legacy endpoint exceptions changed")
 		}
-	}
-	if rules[0].(map[string]any)["domain"].([]any)[0] != "full:"+in.Server.Address || rules[1].(map[string]any)["ip"].([]any)[0] != in.ServerIP || rules[2].(map[string]any)["ip"].([]any)[0] != "2001:db8::9" || rules[3].(map[string]any)["outboundTag"] != "luch-dns-out" {
-		t.Fatal("original/primary/download endpoint exceptions or DNS priority lost")
-	}
+	})
 }
 
 func TestServerIP033OriginalIPDefaults(t *testing.T) {

@@ -108,8 +108,7 @@ func Build(in Input) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	endpointIPs, err := bindServerIPs(in, outbounds, selected)
-	if err != nil {
+	if _, err := bindServerIPs(in, outbounds, selected); err != nil {
 		return nil, err
 	}
 	if in.Settings.HyUpMbps < 0 || in.Settings.HyDownMbps < 0 || in.Settings.HyUpMbps > 1000000 || in.Settings.HyDownMbps > 1000000 {
@@ -212,13 +211,16 @@ func Build(in Input) ([]byte, error) {
 			settings["autoSystemWfpBlockLeak"] = []string{"all"}
 		}
 		inbounds = append(inbounds, map[string]any{"tag": "luch-tun", "protocol": "tun", "settings": settings, "sniffing": sniff})
-		// This precedes DNS/user/profile rules. In addition to the physical
-		// interface binding used by sing-box, keep exact endpoint destinations
-		// out of the tunnel. A broad "all sing-box traffic direct" exception
-		// would bypass policy for unrelated application traffic.
+		// Retain the original endpoint exception before user/profile rules.
+		// A resolved native-Xray domain must NOT grant its entire IP direct
+		// access: unrelated sites may share that address (including port443).
+		// Xray binds its own dial destination/interface independently of this
+		// application routing table. Sing-box retains its legacy IP exception.
+		serverIsIP := false
 		if addr := strings.TrimSpace(in.Server.Address); addr != "" {
 			endpoint := map[string]any{"type": "field", "outboundTag": routing.DirectTag}
 			if ip, err := netip.ParseAddr(addr); err == nil {
+				serverIsIP = true
 				endpoint["ip"] = []string{ip.Unmap().String()}
 			} else {
 				domain, e := routing.SiteRules([]model.SiteRule{{Value: addr, Action: "direct"}})
@@ -235,10 +237,9 @@ func Build(in Input) ([]byte, error) {
 			if err != nil || ip.Zone() != "" {
 				return nil, errors.New("неверный заранее разрешённый адрес сервера")
 			}
-			rules = append(rules, map[string]any{"type": "field", "ip": []string{ip.Unmap().String()}, "outboundTag": routing.DirectTag})
-		}
-		for _, ip := range endpointIPs {
-			rules = append(rules, map[string]any{"type": "field", "ip": []string{ip}, "outboundTag": routing.DirectTag})
+			if in.Server.Core == model.CoreSingbox || serverIsIP {
+				rules = append(rules, map[string]any{"type": "field", "ip": []string{ip.Unmap().String()}, "outboundTag": routing.DirectTag})
+			}
 		}
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"luch-tun"}, "port": "53", "outboundTag": "luch-dns-out"})
 	}

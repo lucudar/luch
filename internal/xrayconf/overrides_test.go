@@ -29,18 +29,23 @@ func TestSiteRulesBeforeApplicationAndProfile(t *testing.T) {
 	if endpoint["domain"].([]any)[0] != "full:vpn.example" || endpoint["outboundTag"] != routing.DirectTag {
 		t.Fatal("endpoint is not exempt before all traffic rules")
 	}
-	if rules[1].(map[string]any)["ip"].([]any)[0] != in.ServerIP {
-		t.Fatal("missing pre-resolved endpoint exception")
-	}
-	if rules[2].(map[string]any)["outboundTag"] != "luch-dns-out" {
+	if rules[1].(map[string]any)["outboundTag"] != "luch-dns-out" {
 		t.Fatal("lost DNS interception priority")
 	}
-	if rules[3].(map[string]any)["domain"].([]any)[0] != "domain:ru" ||
-		rules[3].(map[string]any)["outboundTag"] != routing.ProxyTag ||
-		rules[4].(map[string]any)["outboundTag"] != routing.BlockTag ||
-		rules[5].(map[string]any)["outboundTag"] != routing.DirectTag ||
-		rules[6].(map[string]any)["process"].([]any)[0] != "browser.exe" {
+	if rules[2].(map[string]any)["domain"].([]any)[0] != "domain:ru" ||
+		rules[2].(map[string]any)["outboundTag"] != routing.ProxyTag ||
+		rules[3].(map[string]any)["outboundTag"] != routing.BlockTag ||
+		rules[4].(map[string]any)["outboundTag"] != routing.DirectTag ||
+		rules[5].(map[string]any)["process"].([]any)[0] != "browser.exe" {
 		t.Fatal("user site rules lost priority")
+	}
+	for _, raw := range rules {
+		ips, _ := raw.(map[string]any)["ip"].([]any)
+		for _, ip := range ips {
+			if ip == in.ServerIP {
+				t.Fatal("domain resolution granted unrelated shared-IP traffic a direct exception")
+			}
+		}
 	}
 }
 
