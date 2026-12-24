@@ -63,7 +63,9 @@ func startHy2Server(phys string, ip netip.Addr) (*testServer, error) {
 		b, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
 		return nil, fmt.Errorf("server exited: %s", oneLine(string(b)))
 	}
-	q := url.Values{"security": {"tls"}, "fp": {"chrome"}, "sni": {"luch.test"}, "pinSHA256": {hex.EncodeToString(leaf[:])}}
+	// Plus the harmless extras panels add (type, udp, fastopen, empty host and ech).
+	q := url.Values{"security": {"tls"}, "fp": {"chrome"}, "sni": {"luch.test"}, "pinSHA256": {hex.EncodeToString(leaf[:])},
+		"type": {"hysteria2"}, "udp": {"1"}, "fastopen": {"1"}, "host": {""}, "ech": {""}}
 	link := fmt.Sprintf("hy2://%s@%s:%d?%s#%s", pass, ip, port, q.Encode(), url.PathEscape("Проверка Hysteria2 (3x-ui)"))
 	return &testServer{cmd: cmd, log: access, link: link}, nil
 }
