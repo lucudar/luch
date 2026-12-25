@@ -197,7 +197,7 @@ func Build(in Input) ([]byte, error) {
 			name = brand.ID + "0"
 		}
 		settings := map[string]any{
-			"name": name, "mtu": 1500,
+			"name": name, "mtu": 9000,
 			"gateway": []string{TunAddr4, TunAddr6},
 			// DNS must be an on-link peer, not the address assigned to our
 			// own adapter: Windows would deliver the latter to loopback,
