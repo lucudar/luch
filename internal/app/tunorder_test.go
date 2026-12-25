@@ -224,11 +224,13 @@ func TestTunCheckOrderXray(t *testing.T) {
 	if err := o.a.Connect(ss[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := o.events(), "check(connecting, blocked=false)"; got != want {
+	// The kill switch is on: our filters close before the core starts, so the check runs
+	// under them.
+	if got, want := o.events(), "block, check(connecting, blocked=true)"; got != want {
 		t.Fatalf("connect: %s, want %s", got, want)
 	}
-	if st := o.a.GetStatus(); st.State != model.StateOn {
-		t.Fatalf("status %+v", st)
+	if st := o.a.GetStatus(); st.State != model.StateOn || st.NetBlocked || !o.g.Blocked() {
+		t.Fatalf("status %+v, guard closed %v", st, o.g.Blocked())
 	}
 	if len(o.g.opt.TunLocal) != 2 || !o.g.opt.TunLocal[0].Contains(netip.MustParseAddr("172.19.0.1")) {
 		t.Fatalf("kill switch does not know the TUN addresses: %v", o.g.opt.TunLocal)
@@ -239,11 +241,11 @@ func TestTunCheckOrderXray(t *testing.T) {
 		if err := o.a.restartSame(o.conn(), "test"); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := o.events(), "block, check(switching, blocked=true), unblock"; got != want {
-			t.Fatalf("restart %d: %s, want %s", i, got, want)
+		if got := o.events(); !strings.HasPrefix(got, "block") || strings.Contains(got, "unblock") || !strings.Contains(got, "check(switching, blocked=true)") {
+			t.Fatalf("restart %d opened the switch or skipped the check: %s", i, got)
 		}
-		if st := o.a.GetStatus(); st.State != model.StateOn || st.NetBlocked {
-			t.Fatalf("status %+v", st)
+		if st := o.a.GetStatus(); st.State != model.StateOn || st.NetBlocked || !o.g.Blocked() {
+			t.Fatalf("status %+v, guard closed %v", st, o.g.Blocked())
 		}
 	}
 	// The new adapter does not carry traffic: the switch stays closed, no "connected", the
@@ -254,8 +256,8 @@ func TestTunCheckOrderXray(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "не пропустил трафик") {
 		t.Fatalf("want TUN failure, got %v", err)
 	}
-	if got, want := o.events(), "block, check(switching, blocked=true)"; got != want {
-		t.Fatalf("failed restart: %s, want %s", got, want)
+	if got := o.events(); !strings.HasPrefix(got, "block") || strings.Contains(got, "unblock") || !strings.HasSuffix(got, "check(switching, blocked=true)") {
+		t.Fatalf("failed restart: %s", got)
 	}
 	if st := o.a.GetStatus(); st.State == model.StateOn || !o.g.Blocked() {
 		t.Fatalf("after a failed check: status %+v, blocked %v", st, o.g.Blocked())
@@ -273,9 +275,9 @@ func TestTunCheckOrderXray(t *testing.T) {
 	}
 }
 
-// A sing-box session with the kill switch: our filters close the network right after the
-// first TUN check (0.3.0 left it open until a server switch), the tunnel is checked again
-// under them, and a restart never opens them in between.
+// A sing-box session with the kill switch: our filters close the network before the core
+// starts (0.3.0 left it open until a server switch, 0.3.3 until after the first TUN check),
+// the tunnel is checked under them, and a restart never opens them in between.
 func TestTunCheckOrderSingBoxKillSwitch(t *testing.T) {
 	xbin, sbin := os.Getenv("XRAY_BIN"), os.Getenv("SINGBOX_BIN")
 	if xbin == "" || sbin == "" {
@@ -291,7 +293,7 @@ func TestTunCheckOrderSingBoxKillSwitch(t *testing.T) {
 	if err := o.a.Connect(ss[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := o.events(), "check(connecting, blocked=false), block, check(connecting, blocked=true)"; got != want {
+	if got, want := o.events(), "block, check(connecting, blocked=true)"; got != want {
 		t.Fatalf("connect: %s, want %s", got, want)
 	}
 	if st := o.a.GetStatus(); st.State != model.StateOn || st.NetBlocked || !o.g.Blocked() {

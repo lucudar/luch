@@ -292,7 +292,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		c.bindIface = prober.DefaultInterface(tunName())
 		a.warmServers(ctx, serverID)
 		tn := a.chooseTun()
-		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes(), PermitTunAll: settings.KillSwitch})
+		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes()})
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
 			cancel()
@@ -349,17 +349,8 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 			}
 			return fail(atStep(StepCheck, fmt.Errorf("TUN поднялся, но трафик через него не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения; режим «Системный прокси» должен работать", int(a.opt.TunCheckTimeout.Seconds()), err)))
 		}
-		// A sing-box session with the kill switch is held closed by our own filters; they go
-		// on now that the adapter exists, and the tunnel must still carry traffic under them.
-		if a.sessionGuard(c) {
-			if err := a.checkTun(ctx, c); err != nil {
-				a.logf("app", "kill switch закрыл и туннель, откатываю: %v", err)
-				if cd := (errCoreDied{}); errors.As(err, &cd) {
-					return fail(atStep(StepCore, fmt.Errorf("%w. Всё отключено, интернет работает как до подключения", cd)))
-				}
-				return fail(atStep(StepCheck, fmt.Errorf("с включённым kill switch трафик через TUN не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения", int(a.opt.TunCheckTimeout.Seconds()), err)))
-			}
-		}
+		// With the kill switch on, startOn closed the network with our own filters before
+		// the core started, so this check already ran under them.
 	}
 	if c.mode == "proxy" {
 		err := a.opt.SysProxy.Set(sysproxy.Config{HTTP: fmt.Sprintf("127.0.0.1:%d", c.httpPort), Socks: fmt.Sprintf("127.0.0.1:%d", c.socksPort), Bypass: sysproxy.DefaultBypass})
@@ -726,6 +717,13 @@ func (a *App) startOn(c *connection, server model.Server) error {
 	} else {
 		runner = a.opt.Core.Runner()
 	}
+	// With the kill switch on, our filters close the network before the core creates the
+	// TUN and its routes, so there is no moment when the routes lead to the TUN and the
+	// switch is open. Rather no connection than one without the switch.
+	if c.mode == "tun" && settings.KillSwitch && c.elev != nil && !a.sessionGuard(c) {
+		stopSB()
+		return errors.New("kill switch: не удалось закрыть сеть вне туннеля, подключение отменено")
+	}
 	inst, err := runner.Start(c.ctx, cfg, func(l string) { a.logs.add("xray", l) })
 	if err != nil {
 		stopSB()
@@ -1084,7 +1082,7 @@ func (a *App) block(c *connection) {
 }
 
 func (a *App) unblock(c *connection) {
-	// A sing-box session with the kill switch keeps our filters closed (never opened in
+	// A TUN session with the kill switch keeps our filters closed (never opened in
 	// between, so no gap); everything else opens.
 	if !a.sessionGuard(c) && c.elev != nil {
 		_ = c.elev.Guard().Unblock()
@@ -1092,12 +1090,15 @@ func (a *App) unblock(c *connection) {
 	a.setStatus(func(s *model.Status) { s.NetBlocked = false })
 }
 
-// sessionGuard: with the kill switch on in TUN, Xray's own "all" leak filter keeps every
-// program but xray.exe inside the tunnel. For a sing-box server that filter would also shut
-// out sing-box.exe, so xrayconf leaves it off and our filters (which let xray.exe,
-// sing-box.exe and the TUN's own addresses through) hold the network closed instead.
-// Reports whether it holds them closed. 0.3.0 only did this after a server switch, never
-// on Connect: a sing-box session with the kill switch on was open to bypassing programs.
+// sessionGuard: with the kill switch on in TUN, our own filters (internal/tun) hold the
+// network closed for the whole session, for every core: they let xray.exe, sing-box.exe,
+// the TUN's own addresses, loopback, DHCP and the local network through, with ordinary
+// (not hard) permits, so Windows Firewall rules still apply to traffic through the TUN.
+// Xray's own leak filter only keeps DNS inside the TUN. 0.3.3 asked Xray for "all"
+// instead: its permit for traffic through the TUN did not match when Windows authorized a
+// flow again, and TCP downloads were aborted (windows-check tunreauth); a hard permit for
+// the TUN's addresses (43451b1) fixed that but overrode the person's per-app firewall
+// rules. Reports whether it holds them closed.
 func (a *App) sessionGuard(c *connection) bool {
 	if c.elev == nil {
 		return false
@@ -1105,14 +1106,11 @@ func (a *App) sessionGuard(c *connection) bool {
 	a.mu.Lock()
 	ks := a.st.Settings.KillSwitch
 	a.mu.Unlock()
-	c.mu.Lock()
-	sing := c.sb != nil
-	c.mu.Unlock()
-	if !ks || !sing || c.mode != "tun" {
+	if !ks || c.mode != "tun" {
 		return false
 	}
 	if err := c.elev.Guard().Block(); err != nil {
-		a.logf("app", "kill switch для sing-box: не удалось закрыть сеть вне туннеля: %v", err)
+		a.logf("app", "kill switch: не удалось закрыть сеть вне туннеля: %v", err)
 		return false
 	}
 	return true

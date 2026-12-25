@@ -150,14 +150,14 @@ type wfpGuard struct {
 	engine   windows.Handle
 	sublayer windows.GUID
 	ids      []uint64 // the kill switch filters (Block/Unblock)
-	dnsIDs   []uint64 // permitTun, for the whole session
+	dnsIDs   []uint64 // permitTunDNS, for the whole session
 	paths    []string
 	tunName  string
 	tunLocal []netip.Prefix
 	blocked  bool
 }
 
-func newWFPGuard(paths []string, tunName string, tunLocal []netip.Prefix, permitAll bool) (*wfpGuard, error) {
+func newWFPGuard(paths []string, tunName string, tunLocal []netip.Prefix) (*wfpGuard, error) {
 	key, e := windows.GenerateGUID()
 	if e != nil {
 		return nil, e
@@ -173,14 +173,14 @@ func newWFPGuard(paths []string, tunName string, tunLocal []netip.Prefix, permit
 		_ = g.close()
 		return nil, e
 	}
-	if e = g.permitTun(permitAll); e != nil {
+	if e = g.permitTunDNS(); e != nil {
 		_ = g.close()
 		return nil, e
 	}
 	return g, nil
 }
 
-// permitTun: DNS (ports 53 and 853) from the TUN's own addresses gets a hard permit for
+// permitTunDNS: DNS (ports 53 and 853) from the TUN's own addresses gets a hard permit for
 // the whole session, kill switch or not. Xray's "block 53" (autoSystemWfpBlockLeak=dns, its
 // own sublayer) permits traffic "through the TUN" only when both the local and the next-hop
 // interface are the TUN; when Windows authorizes a flow again after any change of WFP policy
@@ -190,13 +190,7 @@ func newWFPGuard(paths []string, tunName string, tunLocal []netip.Prefix, permit
 // A hard permit (FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT) in our sublayer, which is created
 // before the core's, keeps lower sublayers from overriding it. It only matches connections
 // whose local address is the TUN's, so DNS outside the TUN stays blocked as before.
-// all (the kill switch is on): every connection from the TUN's addresses gets the same hard
-// permit at the two connect layers. Xray's "block all" aborted TCP downloads through the TUN
-// on such a reauthorization (windows-check tunreauth: direction IN, reauthReason 3, layer
-// ALE_AUTH_CONNECT_V4). Connections from outside to the TUN's address (the accept layers)
-// keep the ordinary rules. A connection whose local address is the TUN's leaves through the
-// TUN (strong host model), so nothing outside the tunnel is opened.
-func (g *wfpGuard) permitTun(all bool) error {
+func (g *wfpGuard) permitTunDNS() error {
 	if len(g.tunLocal) == 0 {
 		return nil
 	}
@@ -224,13 +218,6 @@ func (g *wfpGuard) permitTun(all bool) error {
 				return e
 			}
 			g.dnsIDs = append(g.dnsIDs, id)
-			if all && (i == 0 || i == 2) { // AUTH_CONNECT_V4, AUTH_CONNECT_V6
-				id, e = g.addFilter(layer, wfpPermit, wfpFlagClearActionRight, 1000, "Luch: traffic through the TUN", cond[:1], root)
-				if e != nil {
-					return e
-				}
-				g.dnsIDs = append(g.dnsIDs, id)
-			}
 		}
 	}
 	if e := wfpCall(wfpCommit, uintptr(g.engine)); e != nil {

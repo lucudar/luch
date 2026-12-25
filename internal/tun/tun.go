@@ -29,13 +29,6 @@ type Options struct {
 	// the core recreates the adapter while the switch is closed (TunName's LUID is read once,
 	// at Block, and a new adapter may get a new one).
 	TunLocal []netip.Prefix
-	// PermitTunAll (the kill switch is on): every connection from TunLocal gets a hard
-	// permit at the connect layers for the whole session, not only DNS. Xray's "block all"
-	// permits traffic "through the TUN" only when the next-hop interface is the TUN as well,
-	// and when Windows authorizes an established flow again on an arriving packet that does
-	// not match: windows-check tunreauth saw TCP downloads through the TUN aborted
-	// ("block all", direction IN, reauthReason 3) right after connecting.
-	PermitTunAll bool
 }
 
 // Guard is the kill switch: Block closes the network for everything except loopback, the

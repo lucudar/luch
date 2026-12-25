@@ -92,10 +92,14 @@ func TestTunConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{`"protocol": "tun"`, `"::/0"`, `"autoSystemWfpBlockLeak"`, `"all"`, `"process"`, `"luch-dns-out"`} {
+	for _, s := range []string{`"protocol": "tun"`, `"::/0"`, `"autoSystemWfpBlockLeak"`, `"misconfigtun"`, `"process"`, `"luch-dns-out"`} {
 		if !strings.Contains(string(b), s) {
 			t.Fatal("missing", s)
 		}
+	}
+	// The kill switch is our own guard; Xray only keeps DNS inside the TUN.
+	if strings.Contains(string(b), `"all"`) {
+		t.Fatal(`kill switch must not ask Xray for "all"`)
 	}
 }
 

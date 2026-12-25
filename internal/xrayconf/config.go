@@ -207,9 +207,10 @@ func Build(in Input) ([]byte, error) {
 			"autoOutboundsInterface": "auto",
 			"autoSystemWfpBlockLeak": []string{"dns", "misconfigtun"},
 		}
-		if in.Settings.KillSwitch && in.Server.Core != model.CoreSingbox {
-			settings["autoSystemWfpBlockLeak"] = []string{"all"}
-		}
+		// The kill switch is our own WFP guard (internal/tun), for every core. Xray's "all"
+		// permits traffic through the TUN only when the local and the next-hop interface are
+		// both the TUN; when Windows authorized a flow again it did not match and TCP
+		// downloads were aborted (windows-check tunreauth).
 		inbounds = append(inbounds, map[string]any{"tag": "luch-tun", "protocol": "tun", "settings": settings, "sniffing": sniff})
 		// Retain the original endpoint exception before user/profile rules.
 		// A resolved native-Xray domain must NOT grant its entire IP direct
