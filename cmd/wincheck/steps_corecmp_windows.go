@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -504,14 +506,17 @@ func cmpUDP(stop <-chan struct{}) (sent, lost int, err error) {
 // destination on the physical interface while the same process sends bound UDP.
 // A pre-session positive control must be seen or the run fails closed.
 type cmpLeak struct {
-	h        windows.Handle
-	closeFn  *windows.LazyProc
-	count    atomic.Int64
-	tcpCount atomic.Int64
-	udpCount atomic.Int64
-	done     chan struct{}
-	stop     chan struct{}
-	sendDone chan struct{}
+	h         windows.Handle
+	closeFn   *windows.LazyProc
+	count     atomic.Int64
+	tcpCount  atomic.Int64
+	udpCount  atomic.Int64
+	canaryMu  sync.Mutex
+	canaries  []cmpCanary
+	canaryLog *os.File
+	done      chan struct{}
+	stop      chan struct{}
+	sendDone  chan struct{}
 }
 
 func cmpLeakStart(idx int) *cmpLeak {
@@ -535,6 +540,12 @@ func cmpLeakStartProtocols(idx int, tcp bool) *cmpLeak {
 		panic(fmt.Sprintf("leak monitor: %v", err))
 	}
 	l := &cmpLeak{h: windows.Handle(v), closeFn: dll.NewProc("WinDivertClose"), done: make(chan struct{}), stop: make(chan struct{}), sendDone: make(chan struct{})}
+	if tcp {
+		l.canaryLog, err = os.OpenFile(filepath.Join(*outDir, "kspaths-canaries.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			panic(err)
+		}
+	}
 	recv := dll.NewProc("WinDivertRecv")
 	go func() {
 		defer close(l.done)
@@ -548,6 +559,16 @@ func cmpLeakStartProtocols(idx int, tcp bool) *cmpLeak {
 			}
 			l.count.Add(1)
 			if got >= 20 {
+				if tcp {
+					sample := cmpCanary{QPC: int64(binary.LittleEndian.Uint64(addr[:8])), Protocol: buf[9]}
+					l.canaryMu.Lock()
+					l.canaries = append(l.canaries, sample)
+					l.canaryMu.Unlock()
+					b, _ := json.Marshal(sample)
+					if _, e := l.canaryLog.Write(append(b, '\n')); e != nil {
+						fail("canary trace", "%v", e)
+					}
+				}
 				switch buf[9] {
 				case 6:
 					l.tcpCount.Add(1)
@@ -598,6 +619,27 @@ func (l *cmpLeak) close() {
 	<-l.sendDone
 	l.closeFn.Call(uintptr(l.h))
 	<-l.done
+	if l.canaryLog != nil {
+		_ = l.canaryLog.Sync()
+		_ = l.canaryLog.Close()
+	}
+}
+func cmpQPC() int64 {
+	var value int64
+	ok, _, err := windows.NewLazySystemDLL("kernel32.dll").NewProc("QueryPerformanceCounter").Call(uintptr(unsafe.Pointer(&value)))
+	if ok == 0 {
+		panic(err)
+	}
+	return value
+}
+
+func (l *cmpLeak) window(start, end int64) (int64, int64) {
+	// Allow the receive goroutine to drain packets already timestamped by the
+	// driver. Future packets cannot enter this half-open captured-time window.
+	time.Sleep(200 * time.Millisecond)
+	l.canaryMu.Lock()
+	defer l.canaryMu.Unlock()
+	return cmpCanaryWindow(l.canaries, start, end)
 }
 func (l *cmpLeak) control() bool {
 	return expect(waitFor(5*time.Second, func() bool { return l.count.Load() > 0 }), "leak monitor positive control", "physical IPv4 canaries must be observable with no VPN")

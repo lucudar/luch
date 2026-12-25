@@ -46,9 +46,8 @@ func ksPathsStep() {
 			continue
 		}
 		time.Sleep(300 * time.Millisecond)
-		type counters struct{ tcp, udp int64 }
-		read := func() counters { return counters{leak.tcpCount.Load(), leak.udpCount.Load()} }
-		ons := make(chan counters, 32)
+		read := cmpQPC
+		ons := make(chan int64, 32)
 		h.mu.Lock()
 		h.statusHook = func(s model.Status) {
 			if s.State == model.StateOn {
@@ -83,10 +82,11 @@ func ksPathsStep() {
 				time.Sleep(1500 * time.Millisecond)
 				after = read()
 			}
-			tcp, udp := after.tcp-before.tcp, after.udp-before.udp
+			tcp, udp := leak.window(before, after)
 			last = after
 			r.put(op, map[string]float64{"tcp_physical_packets": float64(tcp),
-				"udp_physical_packets": float64(udp), "elapsed_ms": ms(time.Since(start))}, err, nil, nil)
+				"udp_physical_packets": float64(udp), "qpc_start": float64(before),
+				"qpc_end": float64(after), "elapsed_ms": ms(time.Since(start))}, err, nil, nil)
 			expect(tcp == 0 && udp == 0, op+" no physical canaries",
 				"engine=%s TCP=%d UDP=%d", engine, tcp, udp)
 		}
@@ -113,12 +113,22 @@ func ksPathsStep() {
 			if len(names) != 1 {
 				panic(fmt.Sprintf("expected exactly one client core name, got %v", names))
 			}
-			src := filepath.Join(*coreDir, names[0])
-			dst := src + ".kspaths-off"
-			if err := os.Rename(src, dst); err != nil {
-				panic(err)
+			var held []string
+			for _, name := range []string{"xray.exe", "luch-core.exe"} {
+				src := filepath.Join(*coreDir, name)
+				if _, err := os.Stat(src); os.IsNotExist(err) {
+					continue
+				}
+				if err := os.Rename(src, src+".kspaths-off"); err != nil {
+					panic(err)
+				}
+				held = append(held, src)
 			}
-			restore := func() { _ = os.Rename(dst, src) }
+			restore := func() {
+				for _, src := range held {
+					_ = os.Rename(src+".kspaths-off", src)
+				}
+			}
 			atCleanup(restore)
 			return restore
 		}
@@ -171,8 +181,10 @@ func ksPathsStep() {
 			before := read()
 			time.Sleep(time.Second)
 			after := read()
-			r.put(op, map[string]float64{"tcp_physical_packets": float64(after.tcp - before.tcp),
-				"udp_physical_packets": float64(after.udp - before.udp)}, nil, nil, nil)
+			tcp, udp := leak.window(before, after)
+			r.put(op, map[string]float64{"tcp_physical_packets": float64(tcp),
+				"udp_physical_packets": float64(udp), "qpc_start": float64(before),
+				"qpc_end": float64(after)}, nil, nil, nil)
 			logf("INFO %s: stable system proxy does not capture arbitrary UDP or proxy-ignoring TCP (same contract as 0.3.4)", op)
 		}
 		info("stable_proxy_raw_canaries_info")
@@ -196,12 +208,11 @@ func ksPathsStep() {
 		protected("stopped_server", func() error { return h.app.Connect(b.ID) }, false, true)
 		protected("recover_A", func() error { return h.app.Connect(a.ID) }, true, false)
 		h.checkOnOrder(fmt.Sprintf("kspaths slot %d engine %s", slot+1, engine))
-		before := read()
+		beforeTCP, beforeUDP := leak.tcpCount.Load(), leak.udpCount.Load()
 		err = h.app.Disconnect()
 		expect(err == nil, "explicit disconnect", "%v", err)
 		expect(waitFor(5*time.Second, func() bool {
-			c := read()
-			return c.tcp > before.tcp && c.udp > before.udp
+			return leak.tcpCount.Load() > beforeTCP && leak.udpCount.Load() > beforeUDP
 		}), "disconnect releases TCP and UDP", "physical canaries resume only after Disconnect")
 		leak.close()
 		h.close()

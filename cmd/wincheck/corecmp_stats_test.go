@@ -10,6 +10,21 @@ import (
 	"time"
 )
 
+func TestCmpCanaryWindowUsesCaptureTime(t *testing.T) {
+	// Receiver arrival order may differ from packet capture order. A queued
+	// stable-proxy packet before the click must not become a TUN leak, while
+	// packets genuinely captured after the click must remain failures.
+	samples := []cmpCanary{{99, 6}, {101, 17}, {100, 6}, {120, 17}, {119, 6}, {110, 1}}
+	tcp, udp := cmpCanaryWindow(samples, 100, 120)
+	if tcp != 2 || udp != 1 {
+		t.Fatalf("got TCP=%d UDP=%d", tcp, udp)
+	}
+	tcp, udp = cmpCanaryWindow(samples, 120, 121)
+	if tcp != 0 || udp != 1 {
+		t.Fatalf("half-open neighboring window: TCP=%d UDP=%d", tcp, udp)
+	}
+}
+
 func TestCmpQuantile(t *testing.T) {
 	v := []float64{9, 1, 5, 3}
 	if got := cmpQuantile(v, .5); got != 4 {

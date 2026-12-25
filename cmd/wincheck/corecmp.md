@@ -51,8 +51,15 @@ server click, TUN -> system proxy -> TUN, a stopped remote peer, recovery and
 explicit Disconnect. Its monitor adds physical IPv4 TCP SYN canaries to the UDP
 canaries. Both must pass an off-VPN positive control before the test and after
 Disconnect. Each TUN operation, the failed-peer interval and the mode-transition
-windows are strict safety checks. Transition cutoffs snapshot counters in the
-actual status-on callback, not a later polling observation.
+windows are strict safety checks. Transition cutoffs snapshot the Windows QPC
+clock in the actual status-on callback, not a later polling observation.
+`kspaths-canaries.jsonl` retains WinDivert's kernel capture timestamps, and
+operation rows retain half-open QPC measurement windows. A queued packet captured
+before the proxy-to-TUN click is not a transition leak; every packet captured
+inside that window remains a failure. A short receive-queue drain precedes
+classification. Both core executables are temporarily held aside for dead-core
+tests, preventing the watchdog from restarting or falling back to the other
+engine before the requested click; the running fixture peers are unaffected.
 
 Stable system proxy mode deliberately does not capture raw UDP or applications
 ignoring the proxy. Those canaries are separate **information** samples, on both
