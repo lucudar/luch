@@ -82,7 +82,8 @@ func cmpQuantile(v []float64, p float64) float64 {
 	return a[lo] + (a[hi]-a[lo])*(x-float64(lo))
 }
 
-// cmpRead tolerates only a torn final write, not corrupt evidence in the middle.
+// cmpRead is strict, including the final record. cmpRecover is the only place
+// allowed to repair a torn final write before a resumed run appends evidence.
 func cmpRead(r io.Reader) ([]cmpSample, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 4096), 2<<20)
@@ -99,7 +100,37 @@ func cmpRead(r io.Reader) ([]cmpSample, error) {
 		}
 		rows = append(rows, row)
 	}
-	return rows, sc.Err()
+	if err := sc.Err(); err != nil {
+		return rows, err
+	}
+	return rows, pending
+}
+
+// A duration checkpoint is not a completion record if an operation, safety
+// check or other harness precondition failed. Resume must retry that block.
+func cmpBlockComplete(elapsed, target time.Duration, failed bool) bool {
+	return elapsed >= target && !failed
+}
+
+func cmpResume(rows []cmpSample, slot, block int) (elapsed time.Duration, complete bool) {
+	for _, r := range rows {
+		if r.Slot != slot || r.Round != block {
+			continue
+		}
+		if r.Operation == "block_interrupted" {
+			// A failed operation/safety check is not a successful elapsed-time
+			// checkpoint. Retry this block in full, including its scheduled changes.
+			elapsed, complete = 0, false
+			continue
+		}
+		if v := time.Duration(r.Values["elapsed_seconds"] * float64(time.Second)); v > elapsed {
+			elapsed = v
+		}
+		if r.Operation == "block_complete" {
+			complete = true
+		}
+	}
+	return
 }
 
 func cmpSummary(input, output string) error {

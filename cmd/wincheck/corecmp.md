@@ -84,6 +84,9 @@ unfinished block resumes its remaining duration in a **new session**. Torn final
 JSON writes are repaired; corruption in complete rows is fatal. Checkpoints
 bound lost elapsed evidence to thirty seconds. Per-session CPU/stream counters
 restart on resume; raw records explicitly mark resumed duration.
+An explicit operation or safety failure writes `block_interrupted`, not
+`block_complete`; that failed block is retried in full on resume so its scheduled
+changes are not silently skipped.
 
 ## Safety and limitations
 

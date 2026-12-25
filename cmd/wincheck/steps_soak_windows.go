@@ -102,18 +102,7 @@ func soakResume(slot, block int) (elapsed time.Duration, complete bool) {
 	if err != nil {
 		panic(err)
 	}
-	for _, r := range rows {
-		if r.Slot != slot || r.Round != block {
-			continue
-		}
-		if v := time.Duration(r.Values["elapsed_seconds"] * float64(time.Second)); v > elapsed {
-			elapsed = v
-		}
-		if r.Operation == "block_complete" {
-			complete = true
-		}
-	}
-	return
+	return cmpResume(rows, slot, block)
 }
 
 func soakStep() {
@@ -150,6 +139,18 @@ func soakStep() {
 }
 
 func soakBlock(r cmpRun, f *cmpFixture, d, prior time.Duration) {
+	failedChecks := func() int {
+		resMu.Lock()
+		defer resMu.Unlock()
+		n := 0
+		for _, check := range results {
+			if check.Status == "fail" {
+				n++
+			}
+		}
+		return n
+	}
+	failuresAtStart := failedChecks()
 	leak := cmpLeakStart(f.idx)
 	if !leak.control() {
 		leak.close()
@@ -241,8 +242,12 @@ func soakBlock(r cmpRun, f *cmpFixture, d, prior time.Duration) {
 			v["latency_p95_ms"] = cmpQuantile(latency, .95)
 			v["latency_p99_ms"] = cmpQuantile(latency, .99)
 		}
+		if op == "block_complete" && failedChecks() > failuresAtStart {
+			op = "block_interrupted"
+		}
 		r.put(op, v, nil, nil, nil)
 	}
+	operationFailed := false
 	for time.Now().Before(end) {
 		select {
 		case <-statusTick.C:
@@ -287,6 +292,7 @@ func soakBlock(r cmpRun, f *cmpFixture, d, prior time.Duration) {
 				s, srv = a, f.a
 			}
 			if !r.change(h, f, "soak_switch", srv, func() error { return h.app.Connect(s.ID) }) {
+				operationFailed = true
 				break
 			}
 			currentA = !currentA
@@ -298,6 +304,7 @@ func soakBlock(r cmpRun, f *cmpFixture, d, prior time.Duration) {
 				srv = f.b
 			}
 			if !r.change(h, f, "soak_route", srv, func() error { return cmpRoute(h, r.round*100+int(el/time.Minute)) }) {
+				operationFailed = true
 				break
 			}
 			nextRoute += 30 * time.Minute
@@ -307,9 +314,13 @@ func soakBlock(r cmpRun, f *cmpFixture, d, prior time.Duration) {
 	<-streamDone
 	// Prevent the deferred stop from receiving from an unclosed channel:
 	// streamDone is closed, so a second receive returns immediately.
-	sample("block_complete")
 	h.checkOnOrder(fmt.Sprintf("soak slot %d block %d", r.slot, r.round))
 	expect(leak.count.Load() == leakBase, "no physical-egress canary during soak", "%d leaked packets", leak.count.Load()-leakBase)
+	op := "block_interrupted"
+	if cmpBlockComplete(prior+time.Since(start), d, operationFailed || failedChecks() > failuresAtStart) {
+		op = "block_complete"
+	}
+	sample(op)
 	leak.close()
 	_ = h.app.Disconnect()
 }
