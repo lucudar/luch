@@ -141,7 +141,8 @@
               {#if lc}<li><span class="cn">luch-core</span><span class={{ faint: !lc.version }}>{lc.version || 'версия неизвестна'}</span><span class="lic">{lc.license}</span></li>{/if}
               <li><span class="cn">sing-box</span><span class:faint={!sb?.version}>{sb ? sb.version || 'не найдено' : 'версия неизвестна'}</span><span class="lic">{sb?.license || 'GPL-3.0'}</span></li>
             </ul>
-            <p>Ядра работают отдельными программами, их код в Луч не входит. Подпись и контрольная сумма файлов проверяются, sing-box обновляется вместе с Лучом.
+            <p>Ядра работают отдельными программами. luch-core собран из исходников Luch, MPL-2.0, без внешней подписи.
+              Подпись и контрольная сумма файлов Xray и sing-box проверяются, sing-box обновляется вместе с Лучом.
               sing-box распространяется по GPL-3.0{#if sb?.sourceURL}: <button class="link src" onclick={() => api.openURL(sb.sourceURL)}>исходники sing-box {sb.version}</button>{/if}.</p>
           </div>
           <button class="btn" onclick={updateCore} disabled={app.busy.core}><span class="ic" class:spinning={app.busy.core}><Icon name="download" size={16} /></span>{app.busy.core ? 'Обновляем…' : 'Обновить Xray'}</button>

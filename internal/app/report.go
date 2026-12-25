@@ -4,19 +4,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"luch/internal/core"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/idna"
 	"luch/internal/brand"
+	"luch/internal/core"
 	"luch/internal/model"
 )
 
@@ -253,23 +257,7 @@ func (a *App) exportReport(ctx context.Context, targets []reportTarget, folders 
 		engine = "xray"
 	}
 	fmt.Fprintf(&b, "Движок: %s; режим=%s kill switch=%v; статус=%s сеть закрыта=%v\nОшибка: %s\n", engine, settings.Mode, settings.KillSwitch, st.State, st.NetBlocked, st.Error)
-	for _, v := range []struct {
-		name    string
-		version func(context.Context) (string, error)
-	}{
-		{"Основное ядро (" + engine + ")", a.opt.Core.Version}, {"sing-box", a.opt.SingBox.Version},
-	} {
-		vctx, done := context.WithTimeout(ctx, 2*time.Second)
-		ver, err := v.version(vctx)
-		done()
-		fmt.Fprintf(&b, "%s: %s %v\n", v.name, ver, errOrEmpty(err))
-	}
-	if a.opt.Luch != nil && a.opt.Luch.Installed() {
-		vctx, done := context.WithTimeout(ctx, 2*time.Second)
-		ver, err := a.opt.Luch.Version(vctx)
-		done()
-		fmt.Fprintf(&b, "luch-core: %s %v\n", ver, errOrEmpty(err))
-	}
+	b.WriteString(a.reportCoreVersions(ctx, engine))
 	fmt.Fprintf(&b, "Текущий сервер: %s\n", c.server)
 	a.mu.Lock()
 	live := a.conn
@@ -353,9 +341,36 @@ func (a *App) exportReport(ctx context.Context, targets []reportTarget, folders 
 	return path, err
 }
 
+func (a *App) reportCoreVersions(ctx context.Context, engine string) string {
+	var b strings.Builder
+	mainVersion := a.opt.Core.Version
+	if engine == "luch" {
+		mainVersion = a.opt.Luch.Version
+	}
+	for _, v := range []struct {
+		name    string
+		version func(context.Context) (string, error)
+	}{
+		{"Основное ядро (" + engine + ")", mainVersion},
+		{"xray.exe", a.opt.Core.Version}, {"sing-box", a.opt.SingBox.Version},
+	} {
+		vctx, done := context.WithTimeout(ctx, 2*time.Second)
+		ver, err := v.version(vctx)
+		done()
+		fmt.Fprintf(&b, "%s: %s %v\n", v.name, ver, errOrEmpty(err))
+	}
+	if a.opt.Luch != nil && a.opt.Luch.Installed() {
+		vctx, done := context.WithTimeout(ctx, 2*time.Second)
+		ver, err := a.opt.Luch.Version(vctx)
+		done()
+		fmt.Fprintf(&b, "luch-core: %s %v\n", ver, errOrEmpty(err))
+	}
+	return b.String()
+}
+
 var reportLink = regexp.MustCompile(`(?i)\b(?:https?|vless|vmess|trojan|ss|ssr|hysteria2?|hy2|tuic|wireguard|socks|happ|incy)://`)
 
-// safeReport also hides known private/test IPs, which ordinary logs intentionally keep.
+// reportServerLabel also labels known private/test IPs, which ordinary logs keep.
 func (r *Redactor) reportServerLabel(host string) string {
 	if host == "" {
 		return ""
@@ -376,8 +391,15 @@ func (r *Redactor) safeReport(raw string, extra ...string) (string, error) {
 	s := r.Redact(raw)
 	s = strings.ReplaceAll(s, "://[скрыто]", ": [ссылка скрыта]")
 	st := r.st.Load()
-	known := make(map[string]string, len(st.known)+len(extra))
-	for host, kind := range st.known {
+	// Logs have already passed through Redact. Include that spelling of a name
+	// (e.g. a display name containing a domain) as well as its original spelling.
+	names := r.reportNames()
+	s = replaceReportTokens(s, names, func(name string) string {
+		id := names[name]
+		return st.label(id.kind, id.host)
+	})
+	known := make(map[string]string, len(st.reportHosts)+len(extra))
+	for host, kind := range st.reportHosts {
 		known[host] = kind
 	}
 	for _, host := range extra {
@@ -386,16 +408,21 @@ func (r *Redactor) safeReport(raw string, extra ...string) (string, error) {
 			continue
 		}
 		known[host] = "srv"
-		if _, ok := st.known[host]; !ok {
-			// Ordinary logs deliberately do not classify single-label LAN names.
-			re := regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}_.-])(` + regexp.QuoteMeta(host) + `)`)
-			s = replaceGroup(s, re, func(string) (string, bool) { return st.label("srv", host), true })
-		}
 	}
+	s = replaceReportTokens(s, known, func(host string) string {
+		h := host
+		if ascii, err := idna.ToASCII(h); err == nil {
+			h = ascii
+		}
+		return st.label(known[host], h)
+	})
 	hideKnownIP := func(tok string) (string, bool) {
 		host := normHost(tok)
 		if kind, ok := known[host]; ok {
 			return st.label(kind, host), true
+		}
+		if reportPublicIP(tok) {
+			return st.label("ip", host), true
 		}
 		return tok, false
 	}
@@ -411,18 +438,136 @@ func (r *Redactor) checkReport(s string, extra ...string) error {
 	if reportLink.MatchString(s) || redactors[2].re.MatchString(s) {
 		return errors.New("отчёт не сохранён: проверка удаления секретов не пройдена")
 	}
-	lo := strings.ToLower(s)
-	for host := range r.st.Load().known {
-		if host != "" && strings.Contains(lo, strings.ToLower(host)) {
+	for host := range r.st.Load().reportHosts {
+		if reportContainsHost(s, host) {
 			return errors.New("отчёт не сохранён: остался адрес сервера")
 		}
 	}
 	for _, host := range extra {
-		if host != "" && strings.Contains(lo, strings.ToLower(normHost(host))) {
+		if reportContainsHost(s, normHost(host)) {
 			return errors.New("отчёт не сохранён: остался адрес сервера")
 		}
 	}
+	names := r.reportNames()
+	if replaceReportTokens(s, names, func(string) string { return "" }) != s {
+		return errors.New("отчёт не сохранён: осталось имя сервера или подписки")
+	}
+	public := false
+	for _, re := range []*regexp.Regexp{reIPv6, reIPv4} {
+		replaceGroup(s, re, func(tok string) (string, bool) {
+			public = public || reportPublicIP(tok)
+			return tok, false
+		})
+	}
+	if public {
+		return errors.New("отчёт не сохранён: остался публичный IP")
+	}
 	return nil
+}
+
+func reportContainsHost(s, host string) bool {
+	if host == "" {
+		return false
+	}
+	if !strings.ContainsAny(host, ".:") {
+		return replaceReportTokens(s, map[string]bool{host: true}, func(string) string { return "" }) != s
+	}
+	return strings.Contains(strings.ToLower(s), strings.ToLower(host))
+}
+
+func (r *Redactor) reportNames() map[string]reportIdentity {
+	out := make(map[string]reportIdentity)
+	for name, id := range r.st.Load().reportNames {
+		out[name] = id
+		if redacted := r.Redact(name); redacted != "" && !reportAnonymousName.MatchString(redacted) {
+			out[redacted] = id
+		}
+	}
+	return out
+}
+
+var reportAnonymousName = regexp.MustCompile(`^(?:(?:srv|sub|ip)-[0-9a-f]{6}|\[[^\]]*\])$`)
+
+// Whole Unicode tokens only: "DE" must not corrupt "DEBUG", "1" must not
+// corrupt a version, timestamp or generated label. Emoji names need no \b.
+func replaceReportTokens[V any](s string, tokens map[string]V, replacement func(string) string) string {
+	keys := make([]string, 0, len(tokens))
+	for key := range tokens {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	if len(keys) == 0 {
+		return s
+	}
+	quoted := make([]string, len(keys))
+	canonical := make(map[string]string)
+	for i, key := range keys {
+		quoted[i] = regexp.QuoteMeta(key)
+		canonical[strings.ToLower(key)] = key
+	}
+	re := regexp.MustCompile("(?i)(?:" + strings.Join(quoted, "|") + ")")
+	word := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || strings.ContainsRune("_-", r)
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range re.FindAllStringIndex(s, -1) {
+		before, _ := utf8.DecodeLastRuneInString(s[:m[0]])
+		after, _ := utf8.DecodeRuneInString(s[m[1]:])
+		if word(before) || word(after) {
+			continue
+		}
+		// A sentence's final dot is punctuation; a dot inside a hostname,
+		// decimal or version is not a token boundary.
+		if before == '.' {
+			prev, _ := utf8.DecodeLastRuneInString(s[:m[0]-1])
+			if word(prev) {
+				continue
+			}
+		}
+		if after == '.' {
+			next, _ := utf8.DecodeRuneInString(s[m[1]+1:])
+			if word(next) {
+				continue
+			}
+		}
+		if _, err := strconv.Atoi(s[m[0]:m[1]]); err == nil {
+			prev, next := rune(0), rune(0)
+			if before == ':' {
+				prev, _ = utf8.DecodeLastRuneInString(s[:m[0]-1])
+			}
+			if after == ':' {
+				next, _ = utf8.DecodeRuneInString(s[m[1]+1:])
+			}
+			if unicode.IsDigit(prev) || unicode.IsDigit(next) {
+				continue
+			}
+		}
+		b.WriteString(s[last:m[0]])
+		b.WriteString(replacement(canonical[strings.ToLower(s[m[0]:m[1]])]))
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// Unlike ordinary logs, reports do not exempt public DNS or documentation IPs.
+// Private/LAN, loopback, link-local, CGNAT and TUN addresses remain useful.
+func reportPublicIP(tok string) bool {
+	a, err := netip.ParseAddr(tok)
+	if err != nil {
+		return false
+	}
+	a = a.Unmap().WithZone("")
+	return a.IsGlobalUnicast() && !a.IsPrivate() &&
+		!netip.MustParsePrefix("100.64.0.0/10").Contains(a)
 }
 
 func reportFolders(data string) []string {

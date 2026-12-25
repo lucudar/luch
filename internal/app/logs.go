@@ -53,10 +53,14 @@ type Redactor struct {
 }
 
 type redactState struct {
-	key   []byte
-	known map[string]string // normalized host -> label prefix ("srv", "sub")
-	sig   [32]byte          // of the input SetKnown last built known from
+	key         []byte
+	known       map[string]string // normalized host -> label prefix ("srv", "sub")
+	reportHosts map[string]string // also includes single-label hosts, only hidden in reports
+	reportNames map[string]reportIdentity
+	sig         [32]byte // of the input SetKnown last built known from
 }
+
+type reportIdentity struct{ kind, host string }
 
 // NewRedactor uses key for labels (nil = a random key for this process).
 func NewRedactor(key []byte) *Redactor {
@@ -75,7 +79,7 @@ func (r *Redactor) SetKey(key []byte) {
 		return
 	}
 	old := r.st.Load()
-	r.st.Store(&redactState{key: key, known: old.known, sig: old.sig})
+	r.st.Store(&redactState{key: key, known: old.known, reportHosts: old.reportHosts, reportNames: old.reportNames, sig: old.sig})
 }
 
 // SetKnown replaces the known hosts from the saved servers, subscriptions and profiles.
@@ -83,14 +87,16 @@ func (r *Redactor) SetKey(key []byte) {
 func (r *Redactor) SetKnown(servers []model.Server, subs []model.Subscription, profiles []model.RoutingProfile) {
 	old := r.st.Load()
 	h := sha256.New()
+	// Include config contents and names: equal-length SNI/Host changes must invalidate
+	// this cache too. Quoting makes the fields unambiguous even for malformed JSON.
 	for _, s := range servers {
-		fmt.Fprintf(h, "%s|%s|%d|%d\n", s.ID, s.Address, len(s.Outbound), len(s.FullConfig))
+		fmt.Fprintf(h, "%q %q %q %q %q %q\n", s.ID, s.Address, s.Name, []byte(s.Outbound), []byte(s.FullConfig), []byte(s.SingBox))
 	}
 	for _, s := range subs {
-		fmt.Fprintf(h, "%s|%s|%s\n", s.URL, s.SupportURL, s.WebURL)
+		fmt.Fprintf(h, "%q %q %q %q\n", s.Name, s.URL, s.SupportURL, s.WebURL)
 	}
 	for _, p := range profiles {
-		fmt.Fprintf(h, "%s\n", p.SourceURL)
+		fmt.Fprintf(h, "%q %q\n", p.Name, p.SourceURL)
 	}
 	var sig [32]byte
 	copy(sig[:], h.Sum(nil))
@@ -101,30 +107,69 @@ func (r *Redactor) SetKnown(servers []model.Server, subs []model.Subscription, p
 	for k, v := range old.known {
 		known[k] = v
 	}
+	reportHosts := make(map[string]string)
+	for k, v := range old.reportHosts {
+		reportHosts[k] = v
+	}
+	reportNames := make(map[string]reportIdentity)
+	for k, v := range old.reportNames {
+		reportNames[k] = v
+	}
+	addName := func(name, kind, host string) {
+		if name != "" {
+			if reportNames[name].kind == "srv" && kind != "srv" {
+				return
+			}
+			host = normHost(host)
+			if host == "" {
+				host = name
+			}
+			if ascii, err := idna.ToASCII(host); err == nil {
+				host = ascii
+			}
+			reportNames[name] = reportIdentity{kind, host}
+		}
+	}
 	add := func(host, kind string) {
+		h := host
+		if x, _, err := net.SplitHostPort(h); err == nil {
+			h = x
+		}
+		h = normHost(h)
+		if h != "" {
+			if reportHosts[h] != "srv" {
+				reportHosts[h] = kind
+			}
+		}
 		for _, h := range hostForms(host) {
+			if reportHosts[h] != "srv" {
+				reportHosts[h] = kind
+			}
 			if prev, ok := known[h]; !ok || prev != "srv" {
 				known[h] = kind
 			}
 		}
 	}
 	for _, s := range servers {
+		addName(s.Name, "srv", s.Address)
 		add(s.Address, "srv")
-		for _, raw := range []json.RawMessage{s.Outbound, s.FullConfig} {
+		for _, raw := range []json.RawMessage{s.Outbound, s.FullConfig, s.SingBox} {
 			for _, h := range jsonHosts(raw) {
 				add(h, "srv")
 			}
 		}
 	}
 	for _, s := range subs {
+		addName(s.Name, "sub", urlHost(s.URL))
 		for _, u := range []string{s.URL, s.SupportURL, s.WebURL} {
 			add(urlHost(u), "sub")
 		}
 	}
 	for _, p := range profiles {
+		addName(p.Name, "sub", urlHost(p.SourceURL))
 		add(urlHost(p.SourceURL), "sub")
 	}
-	r.st.Store(&redactState{key: old.key, known: known, sig: sig})
+	r.st.Store(&redactState{key: old.key, known: known, reportHosts: reportHosts, reportNames: reportNames, sig: sig})
 }
 
 // Label returns how host appears after redaction ("" host stays "").
@@ -285,7 +330,7 @@ func urlHost(raw string) string {
 }
 
 // hostKeys are the Xray JSON keys that hold a server's host names.
-var hostKeys = map[string]bool{"address": true, "servername": true, "sni": true, "host": true, "server": true, "peer": true, "endpoint": true, "fakehost": true}
+var hostKeys = map[string]bool{"address": true, "servername": true, "server_name": true, "sni": true, "host": true, "authority": true, "server": true, "peer": true, "endpoint": true, "fakehost": true}
 
 func jsonHosts(raw json.RawMessage) []string {
 	if len(raw) == 0 {
