@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|tunbusy|dnsreauth|tunreauth|fwapp|tunmtu|window|cleanup|marker")
+	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|tunbusy|dnsreauth|tunreauth|fwapp|tunmtu|corecmp|soak|window|cleanup|marker")
 	coreDir  = flag.String("core", "", "folder with xray.exe, wintun.dll, sing-box.exe used by the client")
 	outDir   = flag.String("out", "wincheck-out", "logs and results")
 	exePath  = flag.String("exe", "", "Luch.exe (window step)")
@@ -95,6 +95,10 @@ func runCleanup() {
 
 func main() {
 	flag.Parse()
+	if *engineFlag != "xray" && *engineFlag != "luch" {
+		fmt.Fprintln(os.Stderr, "-engine must be xray or luch")
+		os.Exit(2)
+	}
 	if *step == "marker" {
 		os.Exit(markerStep())
 	}
@@ -136,6 +140,10 @@ func main() {
 			cleanupStep()
 		case "bench":
 			benchStep()
+		case "corecmp":
+			corecmpStep()
+		case "soak":
+			soakStep()
 		case "hysteria":
 			hysteriaStep()
 		case "dnsname":
@@ -321,6 +329,14 @@ func newHarness(mode string, killSwitch bool) *harness {
 	s := a.GetSettings()
 	s.Mode = mode
 	s.KillSwitch = killSwitch
+	// JSON keeps the historical base/head bench buildable against pre-Engine
+	// model.Settings too. On current sources this is Settings.Engine.
+	b, _ := json.Marshal(s)
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(b, &fields)
+	fields["engine"], _ = json.Marshal(*engineFlag)
+	b, _ = json.Marshal(fields)
+	_ = json.Unmarshal(b, &s)
 	if err := a.SaveSettings(s); err != nil {
 		panic(err)
 	}

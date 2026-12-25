@@ -1,0 +1,107 @@
+# Real Windows core comparison
+
+Runs `internal/app.App` in-process, using its real core executables and TUN/WFP
+implementation. All VLESS peers, HTTPS/download/echo targets and certificates are
+ephemeral fixtures on the runner. The existing status-on safety probe and core
+DNS still need Internet access. No subscription or service credentials are used.
+
+## Dispatch
+
+The existing `windows-bench.yml` workflow remains the historical base/head speed
+bench by default. New modes run both engine slots on the **same** Windows runner:
+
+```sh
+# Harness validation: same production implementation in both slots.
+gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
+  -f steps=corecmp -f engines="xray xray" -f rounds=5
+gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
+  -f steps=soak -f engines="xray xray" -f soak_minutes=10
+
+# Real comparison, after integrating the persistent core on this branch.
+gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
+  -f steps=corecmp -f engines="xray luch" -f rounds=5
+gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
+  -f steps=soak -f engines="xray luch" -f soak_minutes=100
+```
+
+Artifacts are named `bench-<run-id>`; comparison files live in `wincheck-out`
+(the artifact uploader may flatten that common root). Download with:
+
+```sh
+gh run download RUN_ID --repo lucudar/luch --dir evidence/RUN_ID
+```
+
+The source SHA is saved alongside samples. `-engine xray|luch` applies to every
+ordinary wincheck harness. `-engines "xray luch"` sets the two comparison slots.
+The workflow conditionally builds `luch-core/` with Go 1.27.5 if present, and
+places `luch-core.exe` in the same downloaded core directory. An absent directory
+is a clean build skip, **not proof that the luch engine ran**. Inspect observed
+`process_names`, not just requested `engine`.
+
+## Measurements
+
+`corecmp` runs five or more rounds per slot, alternating slots each round. Each
+round covers kill switch off and on; a fresh harness/session is intentional.
+It times connect, A->B, B->A, an added site rule and eighteen more switches:
+twenty server switches total per session. Every change has four established
+direct TCP echoes, four established proxied TCP echoes and UDP loss measurement.
+Direct echoes have a non-TUN local source; proxied echoes must have a TUN source.
+A public-looking `1.2.3.4` target is redirected by the selected server to fixtures;
+it is not the TEST-NET address misclassified as private in the older speed bench.
+Xray 26 fixture outbounds explicitly permit their local redirect targets.
+
+`on_ms` is click to the status-on event timestamp. `https_ms` is click to the
+first successful local HTTPS request observed by the selected peer, polled
+concurrently with the operation. Poll retries are 100 ms apart, and failed
+attempts can take up to two seconds: this is measured availability with finite
+resolution, not a packet-level transition timestamp. The completion signal is
+a fresh status transition into `on`; a future in-place engine must emit that
+signal for Connect/SaveSettings, even if it retains the process and adapter.
+
+Downloads run ten seconds each with one and four connections. CPU percent is
+percent of one logical CPU; RSS, private bytes, handles, threads and CPU seconds
+are native Windows process counters, excluding peer fixture PIDs. Resources are
+sampled after connect, at each download end and after twenty switches.
+IfIndex/LUID and PID identities are saved before/after each operation.
+Windows can reuse adapter identifiers: equal identities do not prove continuity.
+
+`soak -soak 100m` means **100 connected minutes per slot**, split into four
+25-minute blocks, alternating slots. Each block creates a new session (do not
+interpret it as one uninterrupted 100-minute process lifetime). HTTPS runs every
+five seconds, a throttled long download is kept open/reopened on failure, status
+is sampled every second and resources/checkpoints every thirty seconds.
+Switches occur every ten connected minutes and route changes every thirty
+connected minutes across blocks. Switch and route operations also carry echo
+and UDP measurements. Tables show request percentiles, stream gaps, RSS/handles,
+CPU minutes and sampled outages. CPU excludes an exited process's time since
+its last resource sample. Log-error counts are substring counts, not a parser of
+structured core diagnostics.
+
+Samples are appended and synced as they arrive. To resume, invoke the same
+binary/arguments/output directory; completed soak blocks are skipped and an
+unfinished block resumes its remaining duration in a **new session**. Torn final
+JSON writes are repaired; corruption in complete rows is fatal. Checkpoints
+bound lost elapsed evidence to thirty seconds. Per-session CPU/stream counters
+restart on resume; raw records explicitly mark resumed duration.
+
+## Safety and limitations
+
+Only harness/precondition errors and safety violations fail the job. Bad
+performance, broken established flows and UDP loss are observations, not
+performance thresholds. Existing every-on probes require a real TUN adapter and
+a fresh socket with a TUN local source. Selected-server access logs and local
+HTTPS independently validate the intended proxy path.
+
+The leak monitor is a read-only WinDivert NETWORK sniff on the physical IPv4
+interface. A bound UDP canary is emitted every 50 ms to `1.2.3.5:45979`; it must
+be observable with the VPN off (positive control), and no canary packet may be
+observed during the measured kill-switch session. The sniffer never drops or
+reinjects packets. This detects a physical-egress opening for the exercised
+process/protocol/interface, **not arbitrary packet leaks**: IPv6, other adapters,
+other applications, other protocols, DHCP/ND and intervals before initial `on`
+are not covered. A green run must not be described as a zero-packet-leak proof.
+
+The two fixture peers use VLESS/TCP. An additional Hysteria pair is not included;
+QUIC/Hysteria results cannot be inferred. This is a same-machine local-capacity
+comparison, not a WAN/latency benchmark. Ordinary `bench` still provides its
+existing WinDivert impairment variants separately.
