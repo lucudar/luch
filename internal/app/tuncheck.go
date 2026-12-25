@@ -241,6 +241,7 @@ func dnsAsk(ctx context.Context, server, name string, resend time.Duration) (sen
 	}
 	ids := map[[2]byte]bool{}
 	failed := -1 // last failure code seen
+	fails := 0   // failure answers so far
 	b := make([]byte, 1500)
 	for {
 		q := dnsQuestion(name, sends, ids)
@@ -276,9 +277,13 @@ func dnsAsk(ctx context.Context, server, name string, resend time.Duration) (sen
 				return sends, nil
 			default:
 				failed = rc
+				fails++
 			}
-			if time.Now().Before(end) && ctx.Err() == nil {
-				_ = c.SetReadDeadline(time.Now()) // a failure: ask again at once, under a new name
+			// The first failure: ask again at once, under a new name. Later ones wait for the
+			// usual resend: a server that fails at once would otherwise be asked in a hot loop,
+			// and after 65536 queries dnsQuestion finds no free id and spins forever.
+			if fails == 1 && time.Now().Before(end) && ctx.Err() == nil {
+				_ = c.SetReadDeadline(time.Now())
 			}
 		}
 	}

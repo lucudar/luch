@@ -384,8 +384,12 @@ func TestDNSAskServfailIsNoAnswer(t *testing.T) {
 	always := dnsServer(t, func(string) byte { return 2 })
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel2()
-	_, err = dnsAsk(ctx2, always, "example.test", 200*time.Millisecond)
+	sends, err = dnsAsk(ctx2, always, "example.test", 200*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "SERVFAIL") {
 		t.Fatalf("only SERVFAIL: %v", err)
+	}
+	// One question at once after the first failure, then one per resend: no hot loop.
+	if sends > 6 {
+		t.Fatalf("a server that always fails was asked %d times in 800 ms", sends)
 	}
 }
