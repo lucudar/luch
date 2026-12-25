@@ -25,6 +25,18 @@ func TestCmpCanaryWindowUsesCaptureTime(t *testing.T) {
 	}
 }
 
+func TestCmpMarkerMillisecondIsStrict(t *testing.T) {
+	// Marker received 0.75ms into a wall-clock millisecond, QPC at 10MHz.
+	boundary := cmpMillisecondQPC(100000, 10000000, time.Unix(0, 123750000))
+	if boundary != 92500 {
+		t.Fatal(boundary)
+	}
+	tcp, udp := cmpCanaryWindow([]cmpCanary{{92499, 6}, {92500, 17}, {99999, 6}}, boundary, 110000)
+	if tcp != 1 || udp != 1 {
+		t.Fatalf("same-ms packets must be strict: TCP=%d UDP=%d", tcp, udp)
+	}
+}
+
 func TestCmpQuantile(t *testing.T) {
 	v := []float64{9, 1, 5, 3}
 	if got := cmpQuantile(v, .5); got != 4 {

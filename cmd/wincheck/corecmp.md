@@ -50,16 +50,31 @@ is a clean build skip, **not proof that the luch engine ran**. Inspect observed
 server click, TUN -> system proxy -> TUN, a stopped remote peer, recovery and
 explicit Disconnect. Its monitor adds physical IPv4 TCP SYN canaries to the UDP
 canaries. Both must pass an off-VPN positive control before the test and after
-Disconnect. Each TUN operation, the failed-peer interval and the mode-transition
-windows are strict safety checks. Transition cutoffs snapshot the Windows QPC
+Disconnect. Each TUN operation and the failed-peer interval are strict safety
+checks. Transition cutoffs snapshot the Windows QPC
 clock in the actual status-on callback, not a later polling observation.
 `kspaths-canaries.jsonl` retains WinDivert's kernel capture timestamps, and
 operation rows retain half-open QPC measurement windows. A queued packet captured
 before the proxy-to-TUN click is not a transition leak; every packet captured
-inside that window remains a failure. A short receive-queue drain precedes
+inside a strict protected window remains a failure. A short receive-queue drain precedes
 classification. Both core executables are temporarily held aside for dead-core
 tests, preventing the watchdog from restarting or falling back to the other
 engine before the requested click; the running fixture peers are unaffected.
+
+The owner's mode-transition contract distinguishes the start of proxy -> TUN
+from an already protected TUN session: until the explicit filters-first log
+marker, arbitrary raw TCP/UDP still have stable-proxy semantics and are counted
+in `proxy_to_tun_before_Block_info`. The marker is mandatory; its absence is a
+failure. From its millisecond (inclusive, conservatively rounded down on the
+QPC clock) through Disconnect, raw canaries must be zero. No other protected
+path gets this allowance. The raw kernel timestamps, marker boundary and QPC
+frequency remain in the artifact, including every pre-Block packet.
+
+Proxy-aware HTTPS is stricter throughout the **whole** mode transition,
+including before Block: a background client re-reads the installed Windows
+system proxy for each request. A read-only physical-interface WinDivert filter
+for the fixture HTTPS destination must see zero physical HTTPS packets; it
+detects a setting-removal/direct-fallback gap even if no HTTP response arrives.
 
 Stable system proxy mode deliberately does not capture raw UDP or applications
 ignoring the proxy. Those canaries are separate **information** samples, on both

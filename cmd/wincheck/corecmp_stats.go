@@ -93,6 +93,10 @@ func cmpCanaryWindow(samples []cmpCanary, start, end int64) (tcp, udp int64) {
 	return
 }
 
+func cmpMillisecondQPC(qpc, frequency int64, wall time.Time) int64 {
+	return qpc - int64(wall.Nanosecond()%int(time.Millisecond))*frequency/int64(time.Second)
+}
+
 func cmpQuantile(v []float64, p float64) float64 {
 	if len(v) == 0 {
 		return math.NaN()
