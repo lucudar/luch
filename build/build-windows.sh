@@ -9,7 +9,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-VERSION=${VERSION:-0.3.3}
+VERSION=${VERSION:-0.3.4}
 XRAY_TAG=${XRAY_TAG:-$(sed -n 's/.*CoreVersion = "\(v[0-9.]*\)".*/\1/p' internal/brand/brand.go)}
 OUT=${OUT:-$ROOT/../release}
 STAGE=$(mktemp -d)

@@ -11,7 +11,7 @@ const (
 )
 
 // Version of the client; set at build time with -ldflags "-X luch/internal/brand.Version=...".
-var Version = "0.3.3-dev"
+var Version = "0.3.4-dev"
 
 // UserAgent is sent when fetching subscriptions. Panels key some behaviour off it.
 func UserAgent() string { return Name + "/" + Version }
