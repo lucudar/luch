@@ -245,9 +245,9 @@ func proxyStep() {
 	expect(waitFor(5*time.Second, func() bool { return srv.saw("1.1.1.1:443") }), "test server saw it", "access log has 1.1.1.1:443")
 	// Core killed, binary gone so it cannot come back: without the kill switch the proxy
 	// must be restored at once.
-	coreExe := filepath.Join(*coreDir, "xray.exe")
+	coreExe := filepath.Join(*coreDir, clientCoreExe())
 	var pids []uint32
-	for _, p := range children("xray.exe") {
+	for _, p := range children(clientCoreExe()) {
 		if p != srv.pid() { // the test server is a child of ours too
 			pids = append(pids, p)
 		}
@@ -303,7 +303,7 @@ func tunStep(sing bool) {
 	expect(err == nil, "control: bound HTTPS before TUN", "%v", err)
 
 	var srv *testServer
-	coreName := "xray.exe"
+	coreName := clientCoreExe()
 	if sing {
 		srv = startSingServer(phys, ip)
 		coreName = "sing-box.exe"
@@ -564,7 +564,7 @@ func cleanupStep() {
 		_ = elevate.DeleteTask(n)
 	}
 	for _, p := range processes() {
-		if p.Name == "xray.exe" || p.Name == "sing-box.exe" || p.Name == "luch.exe" {
+		if p.Name == "xray.exe" || p.Name == "sing-box.exe" || p.Name == "luch.exe" || p.Name == "luch-core.exe" {
 			_ = killPID(p.PID)
 		}
 	}
@@ -583,3 +583,12 @@ func dumpNet() {
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// clientCoreExe is the process that carries the client's connection for -engine: xray.exe
+// (a new one for every start and switch) or luch-core.exe (one for the session).
+func clientCoreExe() string {
+	if *engineFlag == "luch" {
+		return "luch-core.exe"
+	}
+	return "xray.exe"
+}
