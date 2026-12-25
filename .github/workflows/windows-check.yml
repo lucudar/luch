@@ -8,9 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu udpcone window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu udpcone window"
+      engine:
+        description: "Core that carries the client's connections: xray (xray.exe, as 0.3.4) or luch (luch-core.exe)"
+        required: false
+        default: "xray"
 
 permissions:
   contents: read
@@ -61,6 +65,29 @@ jobs:
           Copy-Item "sb/sing-box-$env:SINGBOX_VERSION-windows-amd64/sing-box.exe" core
           Get-ChildItem core
 
+      - uses: actions/setup-go@v5
+        if: hashFiles('luch-core/go.mod') != ''
+        with:
+          go-version: "1.27.5"
+          cache: false
+
+      - name: Build luch-core.exe (Go 1.27.5, Xray-core library + Luch files)
+        if: hashFiles('luch-core/go.mod') != ''
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go version
+          Push-Location luch-core
+          go run ./tools/prepare
+          go build -trimpath -ldflags "-s -w" -o ../core/luch-core.exe .
+          Pop-Location
+          ./core/luch-core.exe version
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Build Luch.exe and wincheck.exe
         timeout-minutes: 10
         run: |
@@ -84,73 +111,79 @@ jobs:
         if: always() && contains(github.event.inputs.steps, 'schtasks')
         timeout-minutes: 3
         continue-on-error: true
-        run: ./wincheck.exe -step schtasks -core "$PWD/app/core" -out wincheck-out -deadline 150s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step schtasks -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 150s; exit $LASTEXITCODE
 
       - name: System proxy
         if: always() && contains(github.event.inputs.steps, 'proxy')
         timeout-minutes: 4
         continue-on-error: true
-        run: ./wincheck.exe -step proxy -core "$PWD/app/core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step proxy -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
 
       - name: TUN through Xray
         if: always() && contains(github.event.inputs.steps, 'tun-xray')
         timeout-minutes: 9
         continue-on-error: true
-        run: ./wincheck.exe -step tun-xray -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tun-xray -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: TUN through sing-box
         if: always() && contains(github.event.inputs.steps, 'tun-singbox')
         timeout-minutes: 9
         continue-on-error: true
-        run: ./wincheck.exe -step tun-singbox -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tun-singbox -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: Hysteria 2 (panel-shaped link, proxy and TUN)
         if: always() && contains(github.event.inputs.steps, 'hysteria')
         timeout-minutes: 6
         continue-on-error: true
-        run: ./wincheck.exe -step hysteria -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step hysteria -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
 
       - name: Server by name, dead first DNS (TUN, VLESS and Hysteria 2; before/after)
         if: always() && contains(github.event.inputs.steps, 'dnsname')
         timeout-minutes: 14
         continue-on-error: true
-        run: ./wincheck.exe -step dnsname -core "$PWD/app/core" -out wincheck-out -deadline 720s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step dnsname -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 720s; exit $LASTEXITCODE
 
       - name: TUN with 172.19.0.1 taken by another adapter (Xray and sing-box)
         if: always() && contains(github.event.inputs.steps, 'tunbusy')
         timeout-minutes: 8
         continue-on-error: true
-        run: ./wincheck.exe -step tunbusy -core "$PWD/app/core" -out wincheck-out -deadline 420s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tunbusy -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 420s; exit $LASTEXITCODE
 
       - name: DNS through TUN while the WFP policy changes (Xray, sing-box; kill switch off/on)
         if: always() && contains(github.event.inputs.steps, 'dnsreauth')
         timeout-minutes: 9
         continue-on-error: true
-        run: ./wincheck.exe -step dnsreauth -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step dnsreauth -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 480s; exit $LASTEXITCODE
 
       - name: TCP and UDP through TUN while the WFP policy changes (Xray; kill switch on/off)
         if: always() && contains(github.event.inputs.steps, 'tunreauth')
         timeout-minutes: 6
         continue-on-error: true
-        run: ./wincheck.exe -step tunreauth -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tunreauth -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
 
       - name: Windows Firewall per-app block holds through the TUN (Xray, sing-box; kill switch off/on)
         if: always() && contains(github.event.inputs.steps, 'fwapp')
         timeout-minutes: 6
         continue-on-error: true
-        run: ./wincheck.exe -step fwapp -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step fwapp -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
 
       - name: UDP 1200-8000 bytes and download through TUN, MTU 1500 vs 9000 (VLESS, Hysteria 2)
         if: always() && contains(github.event.inputs.steps, 'tunmtu')
         timeout-minutes: 7
         continue-on-error: true
-        run: ./wincheck.exe -step tunmtu -core "$PWD/app/core" -out wincheck-out -deadline 360s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step tunmtu -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 360s; exit $LASTEXITCODE
+
+      - name: UDP from one local port through the TUN (full-cone within a route; direct->VPN and VPN->DNS kept apart; VLESS, Hysteria 2)
+        if: always() && contains(github.event.inputs.steps, 'udpcone')
+        timeout-minutes: 6
+        continue-on-error: true
+        run: ./wincheck.exe -step udpcone -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')
         timeout-minutes: 4
         continue-on-error: true
-        run: ./wincheck.exe -step window -exe "$PWD/app/Luch.exe" -core "$PWD/app/core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
+        run: ./wincheck.exe -step window -engine "${{ github.event.inputs.engine || 'xray' }}" -exe "$PWD/app/Luch.exe" -core "$PWD/app/core" -out wincheck-out -deadline 200s; exit $LASTEXITCODE
 
       - name: Cleanup (always)
         if: always()
@@ -176,7 +209,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: wincheck-${{ github.run_id }}
+          name: wincheck-${{ github.event.inputs.engine || 'xray' }}-${{ github.run_id }}
           path: |
             wincheck-out/
             unit-tests.txt

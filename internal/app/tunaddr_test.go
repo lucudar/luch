@@ -155,7 +155,15 @@ type recCore struct {
 	cfgs     [][]byte
 	dieAfter time.Duration
 	dieErr   error
+	onStop   func() // called when an instance is stopped (before it stops)
 }
+
+type hookInst struct {
+	core.Instance
+	hook func()
+}
+
+func (h *hookInst) Stop() error { h.hook(); return h.Instance.Stop() }
 
 func (r *recCore) Name() string                                { return "xray" }
 func (r *recCore) Version(ctx context.Context) (string, error) { return r.x.Version(ctx) }
@@ -167,6 +175,12 @@ func (r *recCore) Start(ctx context.Context, cfg []byte, logf core.LogFunc) (cor
 	r.cfgs = append(r.cfgs, cfg)
 	r.mu.Unlock()
 	inst, err := r.x.Runner().Start(ctx, stripTun(cfg), logf)
+	r.mu.Lock()
+	hook := r.onStop
+	r.mu.Unlock()
+	if err == nil && hook != nil {
+		inst = &hookInst{Instance: inst, hook: hook}
+	}
 	if err != nil || r.dieAfter == 0 {
 		return inst, err
 	}

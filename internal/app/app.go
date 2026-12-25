@@ -109,19 +109,30 @@ type Options struct {
 	// UIReadyFile, when set (Windows check only), gets a line once the window's page has
 	// called GetStatus: proof that WebView2, the page and the Go bindings work together.
 	UIReadyFile string
+	// Luch is luch-core (Settings.Engine "luch"); default core/luch-core[.exe].
+	Luch *core.Luch
 }
 
 // App is the Wails service.
 type App struct {
 	opt Options
+	// held: the kill switch kept closed between connections (killhold.go), under mu
+	held heldGuard
+	// saveMu: one SaveSettings at a time, so each applies against the settings before it
+	// and they commit in the order they were called
+	saveMu sync.Mutex
 	// hyPending: subscriptions holding Hysteria servers the previous version could not
 	// parse, still to be downloaded again (hyrevive.go); hyRetried: the one retry after
 	// connecting was used.
-	hyPending map[string]bool
-	hyRetried bool
-	store     *store.Store
-	logs      *logRing
-	prober    *prober.Prober
+	hyPending      map[string]bool
+	hyRetried      bool
+	store          *store.Store
+	logs           *logRing
+	prober         *prober.Prober
+	reportHistory  reportHistory
+	reportMu       sync.Mutex
+	reportProgress ReportProgress
+	reportPath     string
 
 	mu      sync.Mutex
 	st      store.State
@@ -162,6 +173,9 @@ func New(o Options) (*App, error) {
 	}
 	if o.SingBox == nil {
 		o.SingBox = &core.SingBox{Dir: o.CoreDir}
+	}
+	if o.Luch == nil {
+		o.Luch = &core.Luch{Dir: o.CoreDir}
 	}
 	if o.Monitor == 0 {
 		o.Monitor = 3 * time.Minute
@@ -358,7 +372,13 @@ func Shutdown(a *App) {
 	}
 }
 
-func (a *App) logf(src, format string, args ...any) { a.logs.add(src, fmt.Sprintf(format, args...)) }
+func (a *App) logf(src, format string, args ...any) {
+	text := fmt.Sprintf(format, args...)
+	if src == "app" {
+		a.reportHistory.log(a.redact.Redact(text))
+	}
+	a.logs.add(src, text)
+}
 
 // cloneState deep-copies the state (maps and slices) for writing outside a.mu.
 func cloneState(st store.State) store.State {
@@ -750,9 +770,16 @@ func (a *App) SaveSettings(s model.Settings) error {
 			return fmt.Errorf("правило для %s: действие proxy, direct или block", r.Value)
 		}
 	}
+	switch s.Engine {
+	case "", "xray", "luch":
+	default:
+		return errors.New("ядро: xray или luch")
+	}
 	if s.HyUpMbps < 0 || s.HyDownMbps < 0 || s.HyUpMbps > 100000 || s.HyDownMbps > 100000 {
 		return errors.New("скорость Hysteria: от 0 до 100000 Мбит/с")
 	}
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	a.mu.Lock()
 	old := a.st.Settings
 	a.mu.Unlock()
@@ -772,6 +799,14 @@ func (a *App) SaveSettings(s model.Settings) error {
 	a.mu.Unlock()
 	if staleAsk {
 		a.setStatus(func(st *model.Status) { st.NeedAdmin = false })
+	}
+	if !s.KillSwitch && a.releaseHeld("kill switch выключен в настройках", true) && !connected {
+		a.setStatus(func(st *model.Status) {
+			st.NetBlocked = false
+			if st.State == model.StateError {
+				*st = model.Status{State: model.StateOff, UpTotal: st.UpTotal, DownTotal: st.DownTotal}
+			}
+		})
 	}
 	if a.opt.OnSettings != nil {
 		a.opt.OnSettings(old, s)
@@ -795,7 +830,7 @@ func (a *App) SaveSettings(s model.Settings) error {
 }
 
 func connectionShapeChanged(a, b model.Settings) bool {
-	if a.Mode != b.Mode || a.ProfileID != b.ProfileID || a.ServerID != b.ServerID || a.Fingerprint != b.Fingerprint || a.Fragment != b.Fragment {
+	if a.Mode != b.Mode || a.ProfileID != b.ProfileID || a.ServerID != b.ServerID || a.Fingerprint != b.Fingerprint || a.Fragment != b.Fragment || a.Engine != b.Engine {
 		return true
 	}
 	// In TUN the kill switch shapes the core's own WFP leak filters; in proxy mode it is
@@ -974,7 +1009,14 @@ func (a *App) CoreVersions() []model.CoreInfo {
 	if xv == "" {
 		out[0].SourceURL = src("XTLS/Xray-core", brand.CoreVersion)
 	}
-	return append(out, si)
+	out = append(out, si)
+	if a.opt.Luch != nil && a.opt.Luch.Installed() {
+		lv, _ := a.opt.Luch.Version(a.ctx())
+		// luch-core is built from this repository (luch-core/) on the Xray-core library
+		// (MPL-2.0); it comes with Luch and is not updated by UpdateCore.
+		out = append(out, model.CoreInfo{Name: "luch", Version: lv, License: "MPL-2.0", SourceURL: "https://github.com/lucudar/luch/tree/main/luch-core"})
+	}
+	return out
 }
 
 // UpdateCore installs the newest Xray release (checked against its .dgst). While
@@ -1070,73 +1112,6 @@ func (a *App) lastProbes() map[string]model.Probe {
 
 // GetLogs returns the last n log lines (keys already removed).
 func (a *App) GetLogs(n int) []string { return a.logs.last(n) }
-
-// ExportDiagnostics writes a text report without keys, UUIDs or subscription URLs and
-// returns its path.
-func (a *App) ExportDiagnostics() (string, error) {
-	var b strings.Builder
-	ver, verr := a.CoreVersion()
-	fmt.Fprintf(&b, "%s %s, %s/%s\n", brand.Name, brand.Version, runtime.GOOS, runtime.GOARCH)
-	fmt.Fprintf(&b, "Xray: %s %v\n", ver, errOrEmpty(verr))
-	if a.opt.SingBox != nil {
-		sv, serr := a.opt.SingBox.Version(a.ctx())
-		fmt.Fprintf(&b, "sing-box: %s %v\n", sv, errOrEmpty(serr))
-	}
-	fmt.Fprintf(&b, "Права администратора: %v\n", a.opt.IsAdmin())
-	st := a.GetStatus()
-	fmt.Fprintf(&b, "Статус: %s, шаг: %s, ошибка: %s, сеть закрыта: %v\n", st.State, st.Step, st.Error, st.NetBlocked)
-	s := a.GetSettings()
-	fmt.Fprintf(&b, "Настройки: режим=%s killswitch=%v autoconnect=%v hwid=%v fingerprint=%s fragment=%s правил приложений=%d сервер=%s\n",
-		s.Mode, s.KillSwitch, s.AutoConnect, s.SendHWID, s.Fingerprint, s.Fragment, len(s.AppRules), map[bool]string{true: "авто", false: "выбран вручную"}[s.ServerID == ""])
-	a.mu.Lock()
-	fmt.Fprintf(&b, "Подписок: %d, серверов: %d, профилей: %d\n", len(a.st.Subscriptions), len(a.st.Servers), len(a.st.Profiles))
-	byState := map[string]int{}
-	type row struct{ label, fam, state, reason string }
-	var rows []row
-	for _, srv := range a.st.Servers {
-		p := a.st.Probes[a.opt.NetworkID()][srv.ID]
-		byState[nameOr(p.State, "не проверен")]++
-		rows = append(rows, row{a.redact.Label(srv.Address), prober.Family(srv) + " " + srv.Protocol, nameOr(p.State, "-"), p.Reason})
-	}
-	a.mu.Unlock()
-	fmt.Fprintf(&b, "Пробы в этой сети: %v\n", byState)
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].fam != rows[j].fam {
-			return rows[i].fam < rows[j].fam
-		}
-		return rows[i].label < rows[j].label
-	})
-	b.WriteString("  (метка сервера в журнале, транспорт, результат, причина)\n")
-	for _, r := range rows {
-		fmt.Fprintf(&b, "  %-12s %-28s %-8s %s\n", r.label, r.fam, r.state, r.reason)
-	}
-	a.mu.Lock()
-	c := a.conn
-	a.mu.Unlock()
-	if c != nil {
-		c.mu.Lock()
-		fmt.Fprintf(&b, "Подключение: режим=%s ядро=%s sing-box=%v фрагментация=%v интерфейс=%q переключений=%d\n",
-			c.mode, nameOr(c.server.Core, "xray"), c.sb != nil, c.fragment, c.bindIface, c.switchN)
-		if c.mode == "tun" {
-			fmt.Fprintf(&b, "Подсети TUN: %s\n", a.curTun())
-		}
-		c.mu.Unlock()
-		if c.elev != nil {
-			fmt.Fprintf(&b, "Kill switch (наши фильтры WFP): закрыто=%v\n", c.elev.Guard().Blocked())
-		}
-	}
-	b.WriteString("\nСеть (адаптеры, маршруты, DNS):\n")
-	b.WriteString(netDiag())
-	b.WriteString("\nЖурнал:\n")
-	for _, l := range a.logs.last(1000) {
-		b.WriteString(l + "\n")
-	}
-	path := filepath.Join(a.store.Dir(), "diagnostics-"+time.Now().Format("20060102-150405")+".txt")
-	if err := os.WriteFile(path, []byte(a.redact.Redact(b.String())), 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
-}
 
 // ---- helpers ----
 

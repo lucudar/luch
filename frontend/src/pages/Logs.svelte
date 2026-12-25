@@ -3,6 +3,7 @@
   import { app, api } from '../lib/store.svelte';
   import Icon from '../lib/ui/Icon.svelte';
   import Segmented from '../lib/ui/Segmented.svelte';
+  import ReportButton from '../lib/ReportButton.svelte';
 
   type Lv = 'all' | 'warn' | 'error';
   let level = $state<Lv>('all');
@@ -20,10 +21,6 @@
     await api.writeClipboard(lines.map((l) => `${time(l.at)} ${l.level.toUpperCase()} ${l.source}: ${l.text}`).join('\n'));
     app.toast('ok', 'Журнал скопирован');
   }
-  async function exportDiag() {
-    const p = await app.run('diag', () => api.ExportDiagnostics());
-    if (p) app.toast('ok', `Сохранено: ${p}`);
-  }
 </script>
 
 <div class="page logs-page">
@@ -35,8 +32,8 @@
   <input class="field" bind:value={q} placeholder="Поиск" aria-label="Поиск по журналу" />
   <span class="sp"></span>
   <button class="btn ghost sm" onclick={copy}><Icon name="copy" size={14} />Копировать</button>
-  <button class="btn primary sm" onclick={exportDiag} disabled={app.busy.diag}><Icon name="download" size={14} />Сохранить диагностику</button>
 </div>
+<div class="report-tools"><ReportButton /></div>
 
 <div class="out card" bind:this={box}>
   {#each lines as l, i (i)}
@@ -59,6 +56,7 @@
   .tools { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
   .tools input { height: 30px; max-width: 200px; border-radius: var(--r-pill); }
   .sp { flex: 1; }
+  .report-tools { margin-bottom: 10px; }
   .out { flex: 1; min-height: 160px; overflow-y: auto; padding: 10px 0; font-family: var(--mono); font-size: var(--t-xs); line-height: 1.75; user-select: text; }
   .ln { display: grid; grid-template-columns: 66px 72px 1fr; gap: 10px; padding: 0 16px; }
   .ln:hover { background: var(--state-hover); }

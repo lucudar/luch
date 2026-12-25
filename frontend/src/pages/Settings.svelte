@@ -11,6 +11,7 @@
   ];
   const xray = $derived(app.cores.find((c) => c.name === 'xray'));
   const sb = $derived(app.cores.find((c) => c.name === 'singbox'));
+  const lc = $derived(app.cores.find((c) => c.name === 'luch'));
   const xrayVer = $derived(xray?.version || app.coreVersion.replace(/^xray\s*/i, ''));
   const mbps = (v: string) => Math.max(0, Math.min(10000, Math.round(+v || 0)));
   async function updateCore() {
@@ -87,6 +88,14 @@
             options={[{ value: 'off', label: 'Выкл' }, { value: 'auto', label: 'Авто' }, { value: 'on', label: 'Вкл' }]} />
         </div>
         <div class="row">
+          <div class="txt">
+            <b>Ядро</b><p>«Луч» держит одно ядро и адаптер TUN весь сеанс: сервер и правила меняются на ходу, без переподключения</p>
+            <details class="more"><summary>Подробнее</summary><p>«Xray» — прежний способ: при каждой смене сервера или правил запускается новое ядро и заново создаётся адаптер. Протоколы и шифрование у обоих одинаковые (Xray). Если с «Луч» что-то не так, верните «Xray» и пришлите отчёт.</p></details>
+          </div>
+          <Segmented value={s.engine === 'luch' ? 'luch' : 'xray'} label="Ядро" onchange={(v) => app.saveSettings({ engine: v })}
+            options={[{ value: 'luch', label: 'Луч' }, { value: 'xray', label: 'Xray' }]} />
+        </div>
+        <div class="row">
           <div class="txt"><b>Отпечаток TLS</b><p>Под какой браузер маскироваться, если подписка не задала свой</p></div>
           <select class="field fsel" value={s.fingerprint} onchange={(e) => app.saveSettings({ fingerprint: e.currentTarget.value })} aria-label="Отпечаток TLS">
             {#each fps as f}<option value={f.v}>{f.l}</option>{/each}
@@ -129,9 +138,11 @@
             <b>Ядра</b>
             <ul class="cores num">
               <li><span class="cn">Xray</span><span>{xrayVer || 'не найдено'}</span><span class="lic">{xray?.license || 'MPL-2.0'}</span></li>
+              {#if lc}<li><span class="cn">luch-core</span><span class={{ faint: !lc.version }}>{lc.version || 'версия неизвестна'}</span><span class="lic">{lc.license}</span></li>{/if}
               <li><span class="cn">sing-box</span><span class:faint={!sb?.version}>{sb ? sb.version || 'не найдено' : 'версия неизвестна'}</span><span class="lic">{sb?.license || 'GPL-3.0'}</span></li>
             </ul>
-            <p>Ядра работают отдельными программами, их код в Луч не входит. Подпись и контрольная сумма файлов проверяются, sing-box обновляется вместе с Лучом.
+            <p>Ядра работают отдельными программами. luch-core собран из исходников Luch, MPL-2.0, без внешней подписи.
+              Подпись и контрольная сумма файлов Xray и sing-box проверяются, sing-box обновляется вместе с Лучом.
               sing-box распространяется по GPL-3.0{#if sb?.sourceURL}: <button class="link src" onclick={() => api.openURL(sb.sourceURL)}>исходники sing-box {sb.version}</button>{/if}.</p>
           </div>
           <button class="btn" onclick={updateCore} disabled={app.busy.core}><span class="ic" class:spinning={app.busy.core}><Icon name="download" size={16} /></span>{app.busy.core ? 'Обновляем…' : 'Обновить Xray'}</button>

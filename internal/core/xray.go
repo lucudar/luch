@@ -245,5 +245,8 @@ func PID(i Instance) int {
 	if p, ok := i.(*proc); ok && p.cmd.Process != nil {
 		return p.cmd.Process.Pid
 	}
+	if p, ok := i.(*luchProc); ok && p.cmd.Process != nil {
+		return p.cmd.Process.Pid
+	}
 	return 0
 }

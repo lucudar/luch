@@ -1,0 +1,5 @@
+.xray/
+go.work
+go.work.sum
+luch-core
+luch-core.exe
