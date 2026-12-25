@@ -51,9 +51,11 @@ type Result struct {
 
 // Session is one running instance. Its methods may be called from any goroutine.
 type Session struct {
-	mu   sync.Mutex
-	inst *core.Instance
-	cur  parsed
+	mu    sync.Mutex
+	inst  *core.Instance
+	cur   parsed
+	raw   []byte // the config in use
+	asset string
 }
 
 // parsed is a config split into what Apply compares.
@@ -117,7 +119,8 @@ func Start(cfg []byte, assetDir string) (*Session, error) {
 	}
 	// The TUN has its address now: per-app rules must see it as this computer's.
 	xnet.ResetLocalIPCache()
-	ss := &Session{inst: inst, cur: p}
+	installTee()
+	ss := &Session{inst: inst, cur: p, raw: append([]byte(nil), cfg...), asset: assetDir}
 	if p.tunTag != "" {
 		tun.SetUDPRoute(ss.udpRoute)
 	}
@@ -219,10 +222,62 @@ func (s *Session) Apply(cfg []byte, assetDir string) (Result, error) {
 	}
 	res.Took = time.Since(t0)
 	s.cur = next
+	s.raw, s.asset = append([]byte(nil), cfg...), assetDir
 	xnet.ResetLocalIPCache()
 	// New UDP destinations no longer join flows opened under the previous rules.
 	tun.NextUDPGeneration()
 	go closeAll(append(old, gone...))
+	return res, nil
+}
+
+// Renew starts a new generation of connections after the network changed or the computer
+// woke up: every outbound handler is replaced by a fresh one with the same config, which
+// closes the old pools (mux, XHTTP, QUIC/Hysteria sessions) and their flows, so nothing
+// waits on connections of the old network. The TUN adapter, DNS, inbounds and our filters
+// stay; nothing is torn down for routing-table noise (the app decides when to call it).
+func (s *Session) Renew() (Result, error) {
+	t0 := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inst == nil {
+		return Result{}, errors.New("ядро остановлено")
+	}
+	c, err := Build(s.raw, s.asset)
+	if err != nil {
+		return Result{}, err
+	}
+	var put []ob.Handler
+	var res Result
+	for _, oc := range c.Outbound {
+		if oc.Tag == "" {
+			continue
+		}
+		h, err := outbound.NewHandler(s.inst.Ctx, oc, s.inst.Policy, s.inst.Stats, core.NewOutboundProxy)
+		if err != nil {
+			for _, p := range put {
+				_ = p.Close()
+			}
+			return Result{}, fmt.Errorf("outbound %s: %w", oc.Tag, err)
+		}
+		put = append(put, h)
+		res.Replaced = append(res.Replaced, oc.Tag)
+	}
+	old, err := s.inst.Outbound.ReplaceHandlers(put, nil, s.cur.defaultTag())
+	if err != nil {
+		for _, p := range put {
+			_ = p.Close()
+		}
+		return Result{}, err
+	}
+	xnet.ResetLocalIPCache()
+	tun.NextUDPGeneration()
+	health.renews.Add(1)
+	res.Took = time.Since(t0)
+	go func() {
+		for _, h := range old {
+			_ = h.Close()
+		}
+	}()
 	return res, nil
 }
 

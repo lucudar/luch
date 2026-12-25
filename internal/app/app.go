@@ -1141,6 +1141,9 @@ func (a *App) ExportDiagnostics() (string, error) {
 		if c.elev != nil {
 			fmt.Fprintf(&b, "Kill switch (наши фильтры WFP): закрыто=%v\n", c.elev.Guard().Blocked())
 		}
+		if h := a.coreHealth(c); h != "" {
+			fmt.Fprintf(&b, "luch-core: %s\n", h)
+		}
 	}
 	b.WriteString("\nСеть (адаптеры, маршруты, DNS):\n")
 	b.WriteString(netDiag())

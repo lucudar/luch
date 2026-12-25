@@ -383,6 +383,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	go a.watch(c)
 	go a.monitor(c)
 	go a.statsLoop(c)
+	go a.luchWatch(c)
 	c.mu.Lock()
 	geoOK := c.geoReady
 	c.mu.Unlock()
@@ -1487,6 +1488,9 @@ func (a *App) monitor(c *connection) {
 			continue
 		}
 		a.logf("app", "сервер %s: %s — %s", nameOr(srv.Name, "текущий"), p.State, p.Reason)
+		if h := a.coreHealth(c); h != "" {
+			a.logf("app", "luch-core: %s", h) // which stage the flows through it failed at
+		}
 		if !c.auto {
 			// A server picked by hand is never replaced: reconnect to it once, then say so.
 			if !c.isDead() {

@@ -12,7 +12,9 @@
 //
 //	{"id":1,"op":"start","config":{...},"assetDir":"..."}  start the instance (once)
 //	{"id":2,"op":"apply","config":{...},"assetDir":"..."}  change it in place
-//	{"id":3,"op":"stop"}                                   stop and exit
+//	{"id":3,"op":"renew"}   new generation of connections (network changed, woke up)
+//	{"id":4,"op":"stats"}   counters: failed flows by stage, TUN errors, UDP drops, buffers
+//	{"id":5,"op":"stop"}                                   stop and exit
 //
 // Replies: {"id":N,"ok":true,...} or {"id":N,"ok":false,"error":"...","restart":true}
 // (restart: the change needs a new process; nothing was changed). The config never
@@ -72,14 +74,15 @@ type request struct {
 }
 
 type reply struct {
-	ID       int64    `json:"id"`
-	OK       bool     `json:"ok"`
-	Error    string   `json:"error,omitempty"`
-	Restart  bool     `json:"restart,omitempty"`
-	Ms       float64  `json:"ms"`
-	Replaced []string `json:"replaced,omitempty"`
-	Removed  []string `json:"removed,omitempty"`
-	PID      int      `json:"pid,omitempty"`
+	ID       int64             `json:"id"`
+	Stats    *session.Snapshot `json:"stats,omitempty"`
+	OK       bool              `json:"ok"`
+	Error    string            `json:"error,omitempty"`
+	Restart  bool              `json:"restart,omitempty"`
+	Ms       float64           `json:"ms"`
+	Replaced []string          `json:"replaced,omitempty"`
+	Removed  []string          `json:"removed,omitempty"`
+	PID      int               `json:"pid,omitempty"`
 }
 
 func run(in io.Reader, ctl *os.File) int {
@@ -148,6 +151,21 @@ func run(in io.Reader, ctl *os.File) int {
 					log.Printf("luch-core: applied in place in %d ms (replaced %v, removed %v)", time.Since(t0).Milliseconds(), res.Replaced, res.Removed)
 					go debug.FreeOSMemory()
 				}
+			case "renew":
+				if s == nil {
+					r.Error = "ещё не запущено"
+					break
+				}
+				res, e := s.Renew()
+				if e != nil {
+					r.Error = e.Error()
+					break
+				}
+				r.OK, r.Replaced = true, res.Replaced
+				log.Printf("luch-core: new generation of connections in %d ms (outbounds renewed: %v); TUN, DNS and filters kept", time.Since(t0).Milliseconds(), res.Replaced)
+			case "stats":
+				st := session.Stats()
+				r.OK, r.Stats = true, &st
 			case "ping":
 				r.OK = true
 			case "stop":
