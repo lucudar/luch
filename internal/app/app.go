@@ -984,7 +984,14 @@ func (a *App) CoreVersions() []model.CoreInfo {
 	if xv == "" {
 		out[0].SourceURL = src("XTLS/Xray-core", brand.CoreVersion)
 	}
-	return append(out, si)
+	out = append(out, si)
+	if a.opt.Luch != nil && a.opt.Luch.Installed() {
+		lv, _ := a.opt.Luch.Version(a.ctx())
+		// luch-core is built from this repository (luch-core/) on the Xray-core library
+		// (MPL-2.0); it comes with Luch and is not updated by UpdateCore.
+		out = append(out, model.CoreInfo{Name: "luch", Version: lv, License: "MPL-2.0", SourceURL: "https://github.com/lucudar/luch/tree/main/luch-core"})
+	}
+	return out
 }
 
 // UpdateCore installs the newest Xray release (checked against its .dgst). While
