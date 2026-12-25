@@ -276,6 +276,7 @@ func (a *App) exportReport(ctx context.Context, targets []reportTarget, folders 
 	a.mu.Unlock()
 	sort.Strings(probes)
 	b.WriteString("Пробы текущей сети:\n" + strings.Join(probes, "\n") + "\n")
+	b.WriteString(a.reportDiversity(netID))
 	b.WriteString(a.reportHistory.text(time.Now()))
 	b.WriteString("\nСеть (публичные IP скрыты):\n")
 	network := make(chan string, 1)
