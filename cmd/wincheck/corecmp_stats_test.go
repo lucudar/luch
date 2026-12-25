@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -98,5 +99,45 @@ func TestCmpResumeRetriesFailedBlock(t *testing.T) {
 	rows = append(rows, cmpSample{Slot: 1, Round: 1, Operation: "block_complete", Values: map[string]float64{"elapsed_seconds": 60}})
 	if elapsed, done = cmpResume(rows, 1, 1); elapsed != time.Minute || !done {
 		t.Fatalf("successful retry: %s complete=%v", elapsed, done)
+	}
+}
+
+func TestCmpEngineErrorsExcludeExpectedWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want bool
+	}{
+		{"[Warning] common/errors: This feature is deprecated", false},
+		{"Failed to find matching adapter name: Element not found.", false},
+		{"[Info] transport: accepted tcp:1.2.3.4:443", false},
+		{"[Error] proxy/tun: reader failed", true},
+		{"[app] ошибка: подключение не удалось", true},
+		{`{"level": "error", "message": "connection failed"}`, true},
+		{"fatal error: concurrent map writes", true},
+	} {
+		if got := cmpEngineError(tc.line); got != tc.want {
+			t.Fatalf("%q: got %v", tc.line, got)
+		}
+	}
+}
+
+func TestCmpTunDisappearanceClassification(t *testing.T) {
+	if !cmpTunDisappeared(errors.New("TUN после перезапуска: адаптер TUN пропал во время проверки")) {
+		t.Fatal("lost probe must be counted")
+	}
+	if cmpTunDisappeared(nil) || cmpTunDisappeared(errors.New("DNS через TUN не отвечает")) {
+		t.Fatal("do not relabel unrelated failures as missing adapters")
+	}
+}
+
+func TestCmpOutcomeTableKeepsFailedRestarts(t *testing.T) {
+	rows := []cmpSample{
+		{Slot: 1, Engine: "xray", Operation: "forced_restart", Before: &cmpIdentity{}, Values: map[string]float64{"process_changed": 1, "on_ms": 42}},
+		{Slot: 1, Engine: "xray", Operation: "forced_restart", Before: &cmpIdentity{}, Error: "адаптер TUN пропал во время проверки"},
+		{Slot: 1, Engine: "xray", Operation: "forced_restart_flows", Values: map[string]float64{"udp_lost": 5}},
+	}
+	table := cmpOutcomeTable(rows)
+	if !strings.Contains(table, "slot1:xray/ks=false/forced_restart | 2 | 1 | 1 | 1 | 0 | 42.000 | 42.000") {
+		t.Fatal(table)
 	}
 }

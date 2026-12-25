@@ -65,6 +65,25 @@ are native Windows process counters, excluding peer fixture PIDs. Resources are
 sampled after connect, at each download end and after twenty switches.
 IfIndex/LUID and PID identities are saved before/after each operation.
 Windows can reuse adapter identifiers: equal identities do not prove continuity.
+After the throughput and twenty ordinary server switches, each session also
+performs twenty **forced process restarts** for each engine. The harness toggles
+the TUN MTU between 9000 and 8999 through the existing build hook and triggers a
+SaveSettings reconnect with an added site rule. Fixed `inbounds` changes must
+produce `Session.ErrRestart` on luch; observed PID change is required on both
+engines. This phase does not change the preceding throughput measurement.
+`corecmp-operations.txt` reports attempted/failed operations and TUN-probe losses
+separately for server switches and forced restarts. Failed measurements remain
+failed; one explicitly labeled recovery connect can let the remaining planned
+attempts run, but never retries/removes the failed observation. If that recovery
+also fails, the session is aborted and later sessions still run; the tables show
+actual attempts, not an invented full denominator.
+
+`corecmp-adapters.jsonl` records native interface enumeration, adapter-by-name
+lookup, addresses and client PIDs at every change, polled every 50 ms while an
+operation runs. Unlike post-error dumps, this includes the interval before app
+error cleanup. Failed operations also save Windows adapter/address/route dumps.
+The app's "adapter disappeared" message alone cannot distinguish missing object,
+missing expected address or lookup failure; use these traces to distinguish them.
 
 `soak -soak 100m` means **100 connected minutes per slot**, split into four
 25-minute blocks, alternating slots. Each block creates a new session (do not
@@ -75,8 +94,10 @@ Switches occur every ten connected minutes and route changes every thirty
 connected minutes across blocks. Switch and route operations also carry echo
 and UDP measurements. Tables show request percentiles, stream gaps, RSS/handles,
 CPU minutes and sampled outages. CPU excludes an exited process's time since
-its last resource sample. Log-error counts are substring counts, not a parser of
-structured core diagnostics.
+its last resource sample. Log-error counts recognize explicit error/fatal levels
+and application error prefixes, not every line containing the word "error":
+normal `common/errors` deprecation warnings and first adapter discovery misses
+are excluded. This is not a complete parser of structured core diagnostics.
 
 Samples are appended and synced as they arrive. To resume, invoke the same
 binary/arguments/output directory; completed soak blocks are skipped and an

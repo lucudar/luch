@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -166,8 +165,7 @@ func soakBlock(r cmpRun, f *cmpFixture, d, prior time.Duration) {
 	leakBase := leak.count.Load()
 	var logErrors atomic.Int64
 	h.setLogHook(func(_ time.Time, line string) {
-		l := strings.ToLower(line)
-		if strings.Contains(l, "error") || strings.Contains(l, "failed") || strings.Contains(l, "ошиб") {
+		if cmpEngineError(line) {
 			logErrors.Add(1)
 		}
 	})

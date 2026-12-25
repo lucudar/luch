@@ -182,7 +182,7 @@ jobs:
       - name: Publish comparison tables
         if: ${{ always() && (github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak') }}
         run: |
-          Get-ChildItem wincheck-out/*summary.txt, wincheck-out/soak-table.txt -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem wincheck-out/*summary.txt, wincheck-out/*operations.txt, wincheck-out/soak-table.txt -ErrorAction SilentlyContinue | ForEach-Object {
             "### $($_.Name)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
             '```text' | Out-File -Append $env:GITHUB_STEP_SUMMARY
             Get-Content $_.FullName | Out-File -Append $env:GITHUB_STEP_SUMMARY

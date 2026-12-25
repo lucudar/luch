@@ -275,6 +275,8 @@ func (f *cmpFixture) harness(engine string, ks bool) (*harness, model.Server, mo
 // cmpOn measures a real UI operation, not a core subprocess start. Settings
 // reconnect asynchronously; waitOn watches the next status event in either case.
 func (r cmpRun) on(h *harness, f *cmpFixture, op string, srv *testServer, action func() error) bool {
+	stopTrace := r.trace(op)
+	defer stopTrace()
 	before := cmpID(r.servers)
 	prev := h.onCount()
 	mark := srv.logSize()
@@ -305,12 +307,13 @@ func (r cmpRun) on(h *harness, f *cmpFixture, op string, srv *testServer, action
 	}()
 	err := action()
 	if err != nil {
-		r.put(op, nil, err, &before, nil)
+		r.operationFailure(op, err, before)
 		fail("operation "+op, "%v", err)
 		return false
 	}
 	probe, ok := h.waitOn(prev, 60*time.Second)
 	if !expect(ok, "status on "+op, "engine %s slot %d: %+v", r.engine, r.slot, h.app.GetStatus()) {
+		r.operationFailure(op, fmt.Errorf("no fresh on status: %+v", h.app.GetStatus()), before)
 		return false
 	}
 	// The concurrent request loop starts at the click, including any pre-on
@@ -322,21 +325,29 @@ func (r cmpRun) on(h *harness, f *cmpFixture, op string, srv *testServer, action
 		err = fmt.Errorf("no HTTPS success on selected server")
 	}
 	after := cmpID(r.servers)
-	m := map[string]float64{"on_ms": ms(probe.at.Sub(t))}
+	m := map[string]float64{"on_ms": ms(probe.at.Sub(t)), "attempts": 1, "failures": 0, "tun_probe_disappeared": 0}
 	if !firstAt.IsZero() {
 		m["https_ms"] = ms(firstAt.Sub(t))
 	}
 	if !expect(err == nil, "local HTTPS "+op, "%v", err) {
+		m["failures"] = 1
 		r.put(op, m, err, &before, &after)
 		return false
 	}
 	if !expect(waitFor(3*time.Second, func() bool { return srv.sawAfter(mark, reauthTarget+":443") }), "selected server path "+op, "traffic recorded on the selected server") {
+		m["failures"] = 1
+		r.put(op, m, fmt.Errorf("selected server saw no HTTPS"), &before, &after)
 		return false
 	}
 	if !reflect.DeepEqual(before.PIDs, after.PIDs) {
 		m["process_changed"] = 1
 	} else {
 		m["process_changed"] = 0
+	}
+	if op == "forced_restart" && !expect(m["process_changed"] == 1, "forced restart changes the process", "engine=%s before=%v after=%v", r.engine, before.PIDs, after.PIDs) {
+		m["failures"] = 1
+		r.put(op, m, fmt.Errorf("fixed-inbounds change did not restart the process"), &before, &after)
+		return false
 	}
 	if before.IfIndex != after.IfIndex || before.LUID != after.LUID {
 		m["adapter_identity_changed"] = 1
@@ -449,6 +460,15 @@ func (r cmpRun) change(h *harness, f *cmpFixture, op string, srv *testServer, ac
 		fail("UDP precondition", "%v", udpErr)
 	}
 	return ok
+}
+
+func (r cmpRun) changeOrRecover(h *harness, f *cmpFixture, op string, srv *testServer, serverID string, action func() error) bool {
+	if r.change(h, f, op, srv, action) {
+		return true
+	}
+	// The measured attempt stays failed and keeps the job red. A single,
+	// separately labeled connect only permits the remaining planned attempts.
+	return r.on(h, f, "recovery_connect", srv, func() error { return h.app.Connect(serverID) })
 }
 
 func cmpUDP(stop <-chan struct{}) (sent, lost int, err error) {
@@ -573,10 +593,24 @@ func corecmpStep() {
 		return
 	}
 	f := cmpFixtures()
+	// A one-byte MTU change changes fixed inbounds, which Session.Apply must
+	// reject with ErrRestart. Throughput is measured BEFORE this restart phase.
+	var forcedMTU atomic.Int64
+	forcedMTU.Store(9000)
+	previousBuildHook := buildHook
+	buildHook = func(cfg []byte) []byte {
+		if previousBuildHook != nil {
+			cfg = previousBuildHook(cfg)
+		}
+		return setTunMTU(cfg, int(forcedMTU.Load()))
+	}
+	defer func() { buildHook = previousBuildHook }()
 	defer cmpWriteSummary()
 	for round := 1; round <= *cmpRounds; round++ {
 		for slot, eng := range es {
+		sessions:
 			for _, ks := range []bool{false, true} {
+				forcedMTU.Store(9000)
 				r := cmpRun{slot: slot + 1, round: round, engine: eng, ks: ks, servers: f.servers}
 				leak := cmpLeakStart(f.idx)
 				if !leak.control() {
@@ -585,21 +619,30 @@ func corecmpStep() {
 				}
 				h, a, b := f.harness(eng, ks)
 				if !r.on(h, f, "connect", f.a, func() error { return h.app.Connect(a.ID) }) {
-					h.close()
 					leak.close()
-					return
+					h.close()
+					continue sessions
 				}
 				// Allow pre-session canaries already queued at NETWORK to drain
 				// before the measured protected interval begins.
 				time.Sleep(300 * time.Millisecond)
 				baseline := leak.count.Load()
-				r.put("after_connect", cmpResources(f.servers), nil, nil, nil)
-				if !r.change(h, f, "switch_A_B", f.b, func() error { return h.app.Connect(b.ID) }) ||
-					!r.change(h, f, "switch_B_A", f.a, func() error { return h.app.Connect(a.ID) }) ||
-					!r.change(h, f, "route_change", f.a, func() error { return cmpRoute(h, round) }) {
-					h.close()
+				endSession := func() {
+					h.checkOnOrder(fmt.Sprintf("slot %d round %d ks=%v", slot+1, round, ks))
+					packets := leak.count.Load() - baseline
+					r.put("session_safety", map[string]float64{"physical_canary_packets": float64(packets)}, nil, nil, nil)
+					if ks {
+						expect(packets == 0, "no physical-egress canary during protected session", "%d leaked packets", packets)
+					}
 					leak.close()
-					return
+					h.close()
+				}
+				r.put("after_connect", cmpResources(f.servers), nil, nil, nil)
+				if !r.changeOrRecover(h, f, "switch_A_B", f.b, b.ID, func() error { return h.app.Connect(b.ID) }) ||
+					!r.changeOrRecover(h, f, "switch_B_A", f.a, a.ID, func() error { return h.app.Connect(a.ID) }) ||
+					!r.changeOrRecover(h, f, "route_change", f.a, a.ID, func() error { return cmpRoute(h, round) }) {
+					endSession()
+					continue sessions
 				}
 				for _, n := range []int{1, 4} {
 					c0 := cpuOf(cmpID(f.servers).PIDs)
@@ -618,20 +661,28 @@ func corecmpStep() {
 					if i%2 == 1 {
 						s, srv = a, f.a
 					}
-					if !r.change(h, f, "endurance_switch", srv, func() error { return h.app.Connect(s.ID) }) {
-						h.close()
-						leak.close()
-						return
+					if !r.changeOrRecover(h, f, "endurance_switch", srv, s.ID, func() error { return h.app.Connect(s.ID) }) {
+						endSession()
+						continue sessions
 					}
 				}
 				r.put("after_20_switches", cmpResources(f.servers), nil, nil, nil)
-				h.checkOnOrder(fmt.Sprintf("slot %d round %d ks=%v", slot+1, round, ks))
-				if ks {
-					expect(leak.count.Load() == baseline, "no physical-egress canary during protected session", "%d leaked packets", leak.count.Load()-baseline)
+				for i := 0; i < 20; i++ {
+					mtu := int64(8999)
+					if i%2 == 1 {
+						mtu = 9000
+					}
+					ok := r.changeOrRecover(h, f, "forced_restart", f.a, a.ID, func() error {
+						forcedMTU.Store(mtu)
+						return cmpRoute(h, round*1000+slot*100+i+100)
+					})
+					if !ok {
+						endSession()
+						continue sessions
+					}
 				}
-				leak.close()
-				_ = h.app.Disconnect()
-				h.close()
+				r.put("after_20_forced_restarts", cmpResources(f.servers), nil, nil, nil)
+				endSession()
 				cmpWriteSummary()
 			}
 		}
