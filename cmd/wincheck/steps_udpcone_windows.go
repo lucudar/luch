@@ -211,18 +211,21 @@ func startStunTrio(ip netip.Addr) (*stunTrio, error) {
 func (t *stunTrio) close() { t.s1.Close(); t.s2.Close(); t.s3.Close() }
 
 // coneRouting: UDP to reauthTarget goes to the STUN servers on this computer (one freedom
-// outbound, the port kept: one socket for every destination of a client flow), DNS to the
-// blackhole (a DNS query that wrongly joined a VPN flow gets no answer).
-func coneRouting(ip netip.Addr) ([]any, map[string]any) {
+// outbound, the port kept: one socket for every destination of a client flow); DNS to a
+// private address (the client's TUN DNS: a query that wrongly joined a VPN flow) to the
+// blackhole; everything else (the engine's own TUN check: DNS and HTTPS) out directly
+// through the physical adapter, as the other test servers do.
+func coneRouting(phys string, ip netip.Addr) ([]any, map[string]any) {
 	allow := []any{map[string]any{"action": "allow", "ip": []string{ip.String()}}}
 	outs := []any{
+		map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4"},
+			"streamSettings": map[string]any{"sockopt": map[string]any{"interface": phys}}},
 		map[string]any{"tag": "cone", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:0", ip), "firewall": allow}},
 		map[string]any{"tag": "drop", "protocol": "blackhole"},
 	}
 	routing := map[string]any{"rules": []any{
-		map[string]any{"type": "field", "port": "53", "network": "udp", "outboundTag": "drop"},
+		map[string]any{"type": "field", "ip": []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}, "port": "53", "outboundTag": "drop"},
 		map[string]any{"type": "field", "ip": []string{reauthTarget}, "network": "udp", "outboundTag": "cone"},
-		map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "drop"},
 	}}
 	return outs, routing
 }
@@ -232,12 +235,13 @@ func startConeServer(phys string, ip netip.Addr) *testServer {
 	dir := filepath.Join(*outDir, "server-cone-vless")
 	_ = os.MkdirAll(dir, 0o755)
 	access := filepath.Join(dir, "access.log")
-	outs, routing := coneRouting(ip)
+	outs, routing := coneRouting(phys, ip)
 	cfg := map[string]any{
 		"log": map[string]any{"loglevel": "info", "access": access, "error": filepath.Join(dir, "error.log")},
 		"inbounds": []any{map[string]any{"listen": "0.0.0.0", "port": port, "protocol": "vless",
 			"settings": map[string]any{"clients": []any{map[string]any{"id": testUUID}}, "decryption": "none"}, "streamSettings": map[string]any{"network": "tcp"}}},
 		"outbounds": outs, "routing": routing,
+		"dns": map[string]any{"servers": []any{"1.1.1.1"}},
 	}
 	cmd := runServerCore(dir, cfg)
 	waitFor(10*time.Second, func() bool {
@@ -247,7 +251,6 @@ func startConeServer(phys string, ip netip.Addr) *testServer {
 		}
 		return err == nil
 	})
-	_ = phys
 	link := fmt.Sprintf("vless://%s@%s:%d?type=tcp&security=none&encryption=none#%s", testUUID, ip, port, url.PathEscape("Проверка UDP cone VLESS"))
 	return &testServer{cmd: cmd, log: access, link: link}
 }
@@ -265,7 +268,7 @@ func startConeHy2(phys string, ip netip.Addr) (*testServer, error) {
 	leaf := sha256.Sum256(blk.Bytes)
 	pass := "hy2-cone-" + fmt.Sprint(time.Now().UnixNano()%100000)
 	access := filepath.Join(dir, "access.log")
-	outs, routing := coneRouting(ip)
+	outs, routing := coneRouting(phys, ip)
 	stream := map[string]any{"network": "hysteria", "security": "tls",
 		"tlsSettings":      map[string]any{"alpn": []string{"h3"}, "certificates": []any{map[string]any{"certificateFile": cert, "keyFile": key}}},
 		"hysteriaSettings": map[string]any{"version": 2}}
@@ -274,6 +277,7 @@ func startConeHy2(phys string, ip netip.Addr) (*testServer, error) {
 		"inbounds": []any{map[string]any{"listen": "0.0.0.0", "port": port, "protocol": "hysteria",
 			"settings": map[string]any{"version": 2, "users": []any{map[string]any{"auth": pass}}}, "streamSettings": stream}},
 		"outbounds": outs, "routing": routing,
+		"dns": map[string]any{"servers": []any{"1.1.1.1"}},
 	}
 	cmd := runServerCore(dir, cfg)
 	time.Sleep(2 * time.Second)
@@ -281,7 +285,6 @@ func startConeHy2(phys string, ip netip.Addr) (*testServer, error) {
 		b, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
 		return nil, fmt.Errorf("server exited: %s", oneLine(string(b)))
 	}
-	_ = phys
 	q := url.Values{"security": {"tls"}, "sni": {"luch.test"}, "pinSHA256": {hex.EncodeToString(leaf[:])}}
 	link := fmt.Sprintf("hy2://%s@%s:%d?%s#%s", pass, ip, port, q.Encode(), url.PathEscape("Проверка UDP cone Hysteria2"))
 	return &testServer{cmd: cmd, log: access, link: link}, nil

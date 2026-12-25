@@ -3,7 +3,7 @@
 #
 #   build/build-windows.sh            -> ../release/Luch-<version>-windows-x64-portable.zip
 #
-# Needs: Go 1.26+, Node 20+ with npm, wails3 CLI v3.2.0 (go install
+# Needs: Go 1.26+ (luch-core switches itself to Go 1.27.5 through GOTOOLCHAIN), Node 20+ with npm, wails3 CLI v3.2.0 (go install
 # github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0), curl, unzip, zip, sha256sum.
 # Xray-core is downloaded from the official release and checked against its .dgst.
 set -euo pipefail
@@ -55,6 +55,24 @@ GOT=$(sha256sum build/windows/licenses/GPL-3.0.txt | cut -d' ' -f1)
 [ "$GOT" = "$GPL_SHA256" ] || { echo "GPL-3.0.txt checksum mismatch: $GOT"; exit 1; }
 cp build/windows/licenses/GPL-3.0.txt "$PKG/core/GPL-3.0.txt"
 printf 'sing-box %s (GPL-3.0), официальная сборка без изменений.\r\nИсходный код этой версии: https://github.com/SagerNet/sing-box/tree/v%s\r\nАрхив исходников: https://github.com/SagerNet/sing-box/archive/refs/tags/v%s.tar.gz\r\nSHA-256 архива сборки: %s\r\nПолный текст лицензии GPL-3.0: GPL-3.0.txt в этой папке.\r\n' "$SB_VERSION" "$SB_VERSION" "$SB_VERSION" "$SB_SHA256" > "$PKG/core/SOURCE-sing-box.txt"
+
+echo "== luch-core (Xray-core library + Luch files, Go 1.27.5)"
+(
+  cd luch-core
+  export GOTOOLCHAIN=go1.27.5
+  go run ./tools/prepare | tee "$STAGE/luch-core-prepare.txt"
+  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+    -ldflags "-w -s -X main.Version=$VERSION" -o "$PKG/core/luch-core.exe" .
+)
+LC_XRAY=$(sed -n 's/^require github.com\/xtls\/xray-core //p' luch-core/go.mod)
+LC_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+{
+  printf 'luch-core %s: ядро Луча на библиотеке Xray-core (MPL-2.0, полный текст: LICENSE в этой папке).\r\n' "$VERSION"
+  printf 'Исходный код: https://github.com/lucudar/luch/tree/%s/luch-core\r\n' "$LC_COMMIT"
+  printf 'Xray-core: github.com/xtls/xray-core %s\r\n' "$LC_XRAY"
+  printf 'Файлы Xray-core, добавленные или изменённые Лучом (MPL-2.0), лежат в luch-core/_xray:\r\n'
+  sed -n 's/^luch file /  /p' "$STAGE/luch-core-prepare.txt" | sed 's/$/\r/'
+} > "$PKG/core/SOURCE-luch-core.txt"
 
 cp build/windows/README-RU.txt "$PKG/README-RU.txt"
 
