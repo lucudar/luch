@@ -169,6 +169,19 @@ func run(in io.Reader, ctl *os.File) int {
 			case "ping":
 				r.OK = true
 			case "stop":
+				if exitOnStop {
+					// Windows: leave the TUN adapter, its routes and Xray's WFP session to
+					// the process exit (as with xray.exe, which Luch kills). Closed by
+					// Wintun here, the next adapter took ~1.4 s longer to create when it
+					// came within ~2 s (wintunexp, runs 51825575231 and 51826229633: start
+					// to adapter up, back to back, 0.7 s apart: after "stop" 1425 ms, after
+					// a kill 242 ms, xray.exe 245 ms); that is every restart of the core and
+					// every quick «Отключить» -> «Подключить».
+					r.OK = true
+					r.Ms = float64(time.Since(t0).Microseconds()) / 1000
+					send(r)
+					os.Exit(0)
+				}
 				if s != nil {
 					_ = s.Close()
 					s = nil

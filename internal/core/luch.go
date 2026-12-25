@@ -395,8 +395,9 @@ func (p *luchProc) Err() error {
 	return p.err
 }
 
-// Stop asks the core to stop (it closes the TUN adapter and its routes itself), and kills
-// it if it does not within 3 s.
+// Stop asks the core to stop, and kills it if it does not within 3 s. On Windows the core
+// exits without closing its TUN (Windows removes the adapter, routes and Xray's WFP
+// session with the process, as with xray.exe): see luch-core main.go "stop".
 func (p *luchProc) Stop() error {
 	select {
 	case <-p.done:
