@@ -25,6 +25,7 @@ type Health struct {
 	lastAt    time.Time
 	tunErrors atomic.Int64
 	renews    atomic.Int64
+	rerouted  atomic.Int64 // live flows closed because new rules sent them elsewhere
 	started   time.Time
 	buf       sockBufStats
 }
@@ -77,6 +78,8 @@ type Snapshot struct {
 	UDPDrops   int64            `json:"udpDrops"`
 	UDPFlows   int64            `json:"udpFlows"`
 	Renews     int64            `json:"renews"`
+	Rerouted   int64            `json:"rerouted"`   // flows closed: the rules changed their route
+	UDPMoved   int64            `json:"udpMoved"`   // UDP destinations moved to another flow, same reason
 	SockBuf    sockBufStats     `json:"sockBuf"`
 	Goroutines int              `json:"goroutines"`
 	HeapMB     float64          `json:"heapMB"`
@@ -97,6 +100,8 @@ func (h *Health) snapshot() Snapshot {
 	s.TunErrors = h.tunErrors.Load()
 	s.UDPDrops, s.UDPFlows = tun.UDPStats()
 	s.Renews = h.renews.Load()
+	s.Rerouted = h.rerouted.Load()
+	s.UDPMoved = tun.UDPRerouted()
 	s.Goroutines = runtime.NumGoroutine()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)

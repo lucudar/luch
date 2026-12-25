@@ -332,6 +332,8 @@ type LuchStats struct {
 	UDPDrops   int64            `json:"udpDrops"`
 	UDPFlows   int64            `json:"udpFlows"`
 	Renews     int64            `json:"renews"`
+	Rerouted   int64            `json:"rerouted"` // live flows closed: changed rules sent them elsewhere
+	UDPMoved   int64            `json:"udpMoved"` // UDP destinations moved to another flow, same reason
 	Goroutines int              `json:"goroutines"`
 	HeapMB     float64          `json:"heapMB"`
 	UptimeS    int64            `json:"uptimeS"`
@@ -363,9 +365,9 @@ func (p *luchProc) Stats(ctx context.Context) (LuchStats, error) {
 
 // String is one line for the log and the diagnostics file.
 func (s LuchStats) String() string {
-	return fmt.Sprintf("неудачные соединения по стадиям: dns %d, tcp %d, tls %d, авторизация %d, нет данных %d, другое %d (последняя: %s %d с назад); ошибки TUN %d; UDP: потоков %d, отброшено пакетов %d; обновлений соединений %d; буферы UDP %d-%d/%d-%d байт (%d сокетов), TCP %d/%d; горутин %d, память %.0f МБ, работает %d с",
+	return fmt.Sprintf("неудачные соединения по стадиям: dns %d, tcp %d, tls %d, авторизация %d, нет данных %d, другое %d (последняя: %s %d с назад); ошибки TUN %d; UDP: потоков %d, отброшено пакетов %d; обновлений соединений %d; закрыто при смене правил %d (UDP-адресатов перенесено %d); буферы UDP %d-%d/%d-%d байт (%d сокетов), TCP %d/%d; горутин %d, память %.0f МБ, работает %d с",
 		s.Failed["dns"], s.Failed["tcp"], s.Failed["tls"], s.Failed["auth"], s.Failed["nodata"], s.Failed["other"], nameOrDash(s.Last), s.LastAgoS,
-		s.TunErrors, s.UDPFlows, s.UDPDrops, s.Renews, s.SockBuf.UDPRcvMin, s.SockBuf.UDPRcvMax, s.SockBuf.UDPSndMin, s.SockBuf.UDPSndMax, s.SockBuf.UDPSockets,
+		s.TunErrors, s.UDPFlows, s.UDPDrops, s.Renews, s.Rerouted, s.UDPMoved, s.SockBuf.UDPRcvMin, s.SockBuf.UDPRcvMax, s.SockBuf.UDPSndMin, s.SockBuf.UDPSndMax, s.SockBuf.UDPSockets,
 		s.SockBuf.TCPRcvMin, s.SockBuf.TCPSndMin, s.Goroutines, s.HeapMB, s.UptimeS)
 }
 

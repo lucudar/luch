@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ob "github.com/xtls/xray-core/app/outbound"
@@ -56,6 +57,26 @@ type Session struct {
 	cur   parsed
 	raw   []byte // the config in use
 	asset string
+	// recheck: the background passes over live flows after an Apply (tests wait on it)
+	recheck sync.WaitGroup
+	// live: what routing callbacks from the data path read (udpRoute), published under mu
+	// but read without it. Close/Apply/Renew hold mu while flows close, and closing a flow
+	// waits for the TUN's UDP handler: a callback that took mu would deadlock with them.
+	live atomic.Pointer[liveRoute]
+}
+
+type liveRoute struct {
+	inst   *core.Instance
+	tunTag string
+	def    string
+}
+
+func (s *Session) publish() {
+	if s.inst == nil {
+		s.live.Store(nil)
+		return
+	}
+	s.live.Store(&liveRoute{inst: s.inst, tunTag: s.cur.tunTag, def: s.cur.defaultTag()})
 }
 
 // parsed is a config split into what Apply compares.
@@ -72,13 +93,17 @@ type parsed struct {
 // Sniffing is not applied here (no payload yet); a destination whose route depends on a
 // sniffed domain is judged by its address, which errs to a separate flow or to the same
 // outbound the address rules give.
+//
+// It takes no lock of the session (see Session.live).
 func (s *Session) udpRoute(src, dst xnet.Destination) string {
-	s.mu.Lock()
-	inst, tag, def := s.inst, s.cur.tunTag, s.cur.defaultTag()
-	s.mu.Unlock()
-	if inst == nil || inst.Router == nil {
-		return def
+	l := s.live.Load()
+	if l == nil || l.inst.Router == nil {
+		if l == nil {
+			return ""
+		}
+		return l.def
 	}
+	inst, tag, def := l.inst, l.tunTag, l.def
 	ctx := xsession.ContextWithInbound(context.Background(), &xsession.Inbound{Name: "tun", Tag: tag, Source: src})
 	ctx = xsession.ContextWithOutbounds(ctx, []*xsession.Outbound{{Target: dst, OriginalTarget: dst}})
 	r, err := inst.Router.PickRoute(routingsession.AsRoutingContext(ctx))
@@ -121,6 +146,7 @@ func Start(cfg []byte, assetDir string) (*Session, error) {
 	xnet.ResetLocalIPCache()
 	installTee()
 	ss := &Session{inst: inst, cur: p, raw: append([]byte(nil), cfg...), asset: assetDir}
+	ss.publish()
 	if p.tunTag != "" {
 		tun.SetUDPRoute(ss.udpRoute)
 	}
@@ -135,9 +161,10 @@ func (s *Session) Close() error {
 		return nil
 	}
 	tun.SetUDPRoute(nil)
-	err := s.inst.Close()
+	inst := s.inst
 	s.inst = nil
-	return err
+	s.publish()
+	return inst.Close()
 }
 
 // Apply changes the running instance to cfg in place, or returns *ErrRestart (nothing
@@ -211,8 +238,15 @@ func (s *Session) Apply(cfg []byte, assetDir string) (Result, error) {
 		return Result{}, err
 	}
 	if err := s.inst.Router.ReloadRules(rc, false); err != nil {
-		// Put the old handlers back; the new ones never carried a flow the old rules chose.
-		back, _ := s.inst.Outbound.ReplaceHandlers(old, nil, s.cur.defaultTag())
+		// Put the old handlers back and take out the tags this Apply added; the new
+		// handlers never carried a flow the old rules chose. All of them are closed.
+		var added []string
+		for _, h := range put {
+			if _, had := s.cur.outbounds[h.Tag()]; !had {
+				added = append(added, h.Tag())
+			}
+		}
+		back, _ := s.inst.Outbound.ReplaceHandlers(old, added, s.cur.defaultTag())
 		closeAll(back)
 		return Result{}, fmt.Errorf("правила маршрутизации: %w", err)
 	}
@@ -223,10 +257,17 @@ func (s *Session) Apply(cfg []byte, assetDir string) (Result, error) {
 	res.Took = time.Since(t0)
 	s.cur = next
 	s.raw, s.asset = append([]byte(nil), cfg...), assetDir
+	s.publish()
 	xnet.ResetLocalIPCache()
-	// New UDP destinations no longer join flows opened under the previous rules.
+	// New UDP destinations no longer join flows opened under the previous rules, and
+	// those already carried are routed again on their next packet.
 	tun.NextUDPGeneration()
 	go closeAll(append(old, gone...))
+	// Live flows (TCP and UDP, every inbound) whose route the new rules change are closed:
+	// one that went direct must not keep going past the VPN once its rule says "through
+	// the VPN" or "block". Flows whose route stays (direct to direct) keep running.
+	s.recheck.Add(1)
+	go func() { defer s.recheck.Done(); closeRerouted(s.live.Load()) }()
 	return res, nil
 }
 

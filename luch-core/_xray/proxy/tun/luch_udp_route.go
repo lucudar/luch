@@ -21,6 +21,7 @@ var (
 	udpGeneration atomic.Uint64
 	udpDrops      atomic.Int64 // packets dropped: a flow's queue was full
 	udpFlows      atomic.Int64 // flows open now
+	udpRerouted   atomic.Int64 // destinations moved to another flow after the rules changed
 )
 
 // UDPStats: packets dropped so far because a flow's queue was full, and flows open now.
@@ -36,9 +37,13 @@ func SetUDPRoute(f UDPRouteFunc) {
 	udpRoute.Store(&f)
 }
 
+// UDPRerouted: destinations that left their flow because the rules changed their route.
+func UDPRerouted() int64 { return udpRerouted.Load() }
+
 // NextUDPGeneration starts a new routing generation (after routing or outbounds changed):
-// a packet to a new destination no longer joins a flow opened under the previous rules.
-// Flows already open keep running.
+// a packet to a new destination no longer joins a flow opened under the previous rules,
+// and a destination already carried by a flow is routed again on its next packet (it
+// moves to another flow if its route changed).
 func NextUDPGeneration() { udpGeneration.Add(1) }
 
 func udpRouteOf(src, dst net.Destination) (route string, gen uint64, routed bool) {

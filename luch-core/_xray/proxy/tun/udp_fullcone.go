@@ -30,7 +30,7 @@ import (
 type udpConnectionHandler struct {
 	sync.RWMutex
 
-	udpConns map[flowKey]*udpConn
+	udpConns map[flowKey]*udpEntry
 	// bySrc: the flows of each local source (several only when routes differ)
 	bySrc map[net.Destination][]*udpConn
 	// closed is set by closeAll; a packet that arrives after it opens no flow
@@ -42,7 +42,7 @@ type udpConnectionHandler struct {
 
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
 	handler := &udpConnectionHandler{
-		udpConns:         make(map[flowKey]*udpConn),
+		udpConns:         make(map[flowKey]*udpEntry),
 		bySrc:            make(map[net.Destination][]*udpConn),
 		handleConnection: handleConnection,
 		writePacket:      writePacket,
@@ -54,15 +54,32 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 // flowKey is one UDP flow: the local source and the destination it was routed for (Luch).
 type flowKey struct{ src, dst net.Destination }
 
+// udpEntry: the flow carrying one source/destination pair, and the routing generation the
+// pair was last routed in (Luch). routed=false: no route function (upstream behaviour).
+type udpEntry struct {
+	conn   *udpConn
+	gen    uint64
+	routed bool
+}
+
 // HandlePacket handles UDP packets coming from tun, to forward to the dispatcher.
 // Full-cone within one route: see the note at the top of the file (Luch).
+//
+// The route function is called with no lock of the handler held: it reads the live
+// routing (luch-core: the session), and the session's Close/Apply/Renew close flows,
+// which takes this lock; routing under the lock would deadlock with them. After a
+// change of rules (a new generation) a destination already carried by a flow is routed
+// again on its next packet: if it now goes another way, it leaves that flow and opens
+// (or joins) a flow of the new route, so a destination that became "through the VPN" or
+// "block" never keeps going out the old way.
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
 	key := flowKey{src: src, dst: dst}
 
 	u.RLock()
-	conn, found := u.udpConns[key]
-	if found {
+	e, found := u.udpConns[key]
+	if found && (!e.routed || e.gen == udpGeneration.Load()) {
+		conn := e.conn
 		if !conn.queue.push(data) {
 			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
 			udpDrops.Add(1)
@@ -73,6 +90,9 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 	}
 	u.RUnlock()
 
+	// Route first, without the lock; the flows may change meanwhile, so look again after.
+	route, gen, routed := udpRouteOf(src, dst)
+
 	u.Lock()
 	defer u.Unlock()
 
@@ -80,9 +100,22 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 		data.Release()
 		return
 	}
-	conn, found = u.udpConns[key]
-	if !found {
-		route, gen, routed := udpRouteOf(src, dst)
+	e, found = u.udpConns[key]
+	if found && e.routed && e.gen != gen {
+		if e.conn.route == route {
+			e.gen = gen // the same way under the new rules: keep the flow
+		} else {
+			// Another way now: this destination leaves the old flow (which keeps its other
+			// destinations, if any; the dispatcher closes a flow whose own route changed).
+			u.dropKey(e.conn, key)
+			found = false
+			udpRerouted.Add(1)
+		}
+	}
+	var conn *udpConn
+	if found {
+		conn = e.conn
+	} else {
 		for _, c := range u.bySrc[src] {
 			if !routed || (c.route == route && c.gen == gen) {
 				conn = c
@@ -97,7 +130,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 			udpFlows.Add(1)
 			go u.handleConnection(conn, dst)
 		}
-		u.udpConns[key] = conn
+		u.udpConns[key] = &udpEntry{conn: conn, gen: gen, routed: routed}
 	}
 
 	// queue the packet for the reader of the connection, or discard it
@@ -105,6 +138,17 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 		errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full 2")
 		udpDrops.Add(1)
 		data.Release()
+	}
+}
+
+// dropKey takes key off conn (lock held).
+func (u *udpConnectionHandler) dropKey(conn *udpConn, key flowKey) {
+	delete(u.udpConns, key)
+	for i, k := range conn.keys {
+		if k == key {
+			conn.keys = append(conn.keys[:i:i], conn.keys[i+1:]...)
+			break
+		}
 	}
 }
 
@@ -118,7 +162,7 @@ func (u *udpConnectionHandler) closeAll() {
 	for _, list := range u.bySrc {
 		conns = append(conns, list...)
 	}
-	u.udpConns = make(map[flowKey]*udpConn)
+	u.udpConns = make(map[flowKey]*udpEntry)
 	u.bySrc = make(map[net.Destination][]*udpConn)
 	u.Unlock()
 	for _, c := range conns {
@@ -131,7 +175,7 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
 	// Close runs twice per flow; a newer conn may already own a key.
 	for _, key := range conn.keys {
-		if u.udpConns[key] == conn {
+		if e := u.udpConns[key]; e != nil && e.conn == conn {
 			delete(u.udpConns, key)
 		}
 	}

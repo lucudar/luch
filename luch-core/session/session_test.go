@@ -171,10 +171,18 @@ type cfgOpts struct {
 	directPort int // routed direct
 	blockPort  int // routed to block, 0 = none
 	dns        string
+	noDirect   bool // no rule for directPort (it goes to the default, "proxy")
+	extra      bool // an extra outbound "extra" and a rule to a balancer that does not exist
 }
 
 func config(o cfgOpts) []byte {
-	rules := []any{map[string]any{"type": "field", "port": strconv.Itoa(o.directPort), "outboundTag": "direct"}}
+	rules := []any{}
+	if !o.noDirect {
+		rules = append(rules, map[string]any{"type": "field", "port": strconv.Itoa(o.directPort), "outboundTag": "direct"})
+	}
+	if o.extra {
+		rules = append(rules, map[string]any{"type": "field", "port": "1", "balancerTag": "missing"})
+	}
 	if o.blockPort != 0 {
 		rules = append(rules, map[string]any{"type": "field", "port": strconv.Itoa(o.blockPort), "outboundTag": "block"})
 	}
@@ -188,6 +196,9 @@ func config(o cfgOpts) []byte {
 			map[string]any{"tag": "block", "protocol": "blackhole"},
 		},
 		"routing": map[string]any{"domainStrategy": "AsIs", "rules": rules},
+	}
+	if o.extra {
+		cfg["outbounds"] = append(cfg["outbounds"].([]any), map[string]any{"tag": "extra", "protocol": "freedom"})
 	}
 	if o.dns != "" {
 		cfg["dns"] = map[string]any{"servers": []string{o.dns}}

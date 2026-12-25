@@ -228,3 +228,144 @@ func TestLuchUDPFinishedFlowFreesKeys(t *testing.T) {
 		t.Fatalf("no new flow after the old one finished: %d", len(r.conns))
 	}
 }
+
+// After the rules change a destination already carried by a flow is routed again: one that
+// became "through the VPN" leaves its direct flow for a flow of the new route (it must not
+// keep going out directly), the flow keeps its other destinations, and a destination whose
+// route did not change stays on its flow.
+func TestLuchUDPRouteChangeMovesDestination(t *testing.T) {
+	var mu sync.Mutex
+	viaVPN := false
+	SetUDPRoute(func(src, dst net.Destination) string {
+		mu.Lock()
+		defer mu.Unlock()
+		if dst == ruSite && !viaVPN {
+			return "direct"
+		}
+		if dst == stun2 {
+			return "direct"
+		}
+		return "proxy"
+	})
+	defer SetUDPRoute(nil)
+	r, h := newRecorder()
+	defer h.closeAll()
+	h.HandlePacket(tunSrc, ruSite, buf.FromBytes([]byte("d1")))
+	h.HandlePacket(tunSrc, stun2, buf.FromBytes([]byte("d2"))) // joins the direct flow
+	r.wait(t, 2)
+	mu.Lock()
+	viaVPN = true
+	mu.Unlock()
+	NextUDPGeneration()
+	h.HandlePacket(tunSrc, ruSite, buf.FromBytes([]byte("v1")))
+	h.HandlePacket(tunSrc, stun2, buf.FromBytes([]byte("d3")))
+	r.wait(t, 4)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// flows are recorded by their first destination: the direct flow (ruSite) and the new
+	// proxy flow, also opened for ruSite
+	if len(r.conns) != 2 || r.dispatched[ruSite] != 2 {
+		t.Fatalf("want a new flow for the moved destination, got dispatches %v", r.dispatched)
+	}
+	direct, vpn := 0, 0
+	for _, p := range r.got[ruSite] {
+		switch p {
+		case "d1", "d2", "d3":
+			direct++
+		case "v1":
+			vpn++
+		}
+	}
+	if direct != 3 || vpn != 1 {
+		t.Fatalf("packets: %v", r.got)
+	}
+	h.RLock()
+	defer h.RUnlock()
+	if e := h.udpConns[flowKey{tunSrc, ruSite}]; e == nil || e.conn.route != "proxy" {
+		t.Fatalf("moved destination not on the proxy flow: %+v", e)
+	}
+	if e := h.udpConns[flowKey{tunSrc, stun2}]; e == nil || e.conn.route != "direct" {
+		t.Fatalf("unchanged destination left its flow: %+v", e)
+	}
+}
+
+// The route function runs with no lock of the handler held. luch-core's route function
+// reads the session, whose Close holds the session lock while the instance closes the UDP
+// flows (closeAll takes the handler lock): routing under the handler lock deadlocked
+// disconnect against a new UDP destination.
+func TestLuchUDPRouteNotUnderHandlerLock(t *testing.T) {
+	var session sync.Mutex // stands for the session lock
+	entered := make(chan struct{})
+	SetUDPRoute(func(src, dst net.Destination) string {
+		close(entered)
+		session.Lock() // like Session.udpRoute before the fix
+		defer session.Unlock()
+		return "proxy"
+	})
+	defer SetUDPRoute(nil)
+	_, h := newRecorder()
+	session.Lock() // Session.Close: holds the session lock ...
+	done := make(chan struct{})
+	go func() {
+		h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("x")))
+		close(done)
+	}()
+	<-entered
+	closed := make(chan struct{})
+	go func() { h.closeAll(); close(closed) }() // ... while the instance closes the flows
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("closeAll blocked by a packet being routed: deadlock")
+	}
+	session.Unlock()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("packet never finished")
+	}
+	h.RLock()
+	defer h.RUnlock()
+	if len(h.udpConns) != 0 || len(h.bySrc) != 0 {
+		t.Fatalf("a flow opened after closeAll: %d", len(h.udpConns))
+	}
+}
+
+// Many new destinations from many ports while the rules change and the flows close: no
+// race, no deadlock (go test -race).
+func TestLuchUDPConcurrentRoutingAndClose(t *testing.T) {
+	SetUDPRoute(routeOf)
+	defer SetUDPRoute(nil)
+	_, h := newRecorder()
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				src := udp(172, 19, 0, 1, net.Port(40000+g))
+				dst := udp(203, 0, byte(g), byte(i%250), net.Port(1000+i%7))
+				h.HandlePacket(src, dst, buf.FromBytes([]byte("p")))
+				if i%50 == 0 {
+					NextUDPGeneration()
+				}
+			}
+		}(g)
+	}
+	time.Sleep(300 * time.Millisecond)
+	done := make(chan struct{})
+	go func() { h.closeAll(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("closeAll hung under load")
+	}
+	close(stop)
+	wg.Wait()
+}
