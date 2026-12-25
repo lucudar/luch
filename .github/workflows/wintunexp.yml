@@ -44,7 +44,7 @@ jobs:
       - name: Real cores
         timeout-minutes: 15
         run: |
-          ./exp/wintunexp.exe -rounds 5 -xray "$PWD/exp/xray.exe" -luch "$PWD/exp/luch-core.exe" 2>&1 | Tee-Object -FilePath exp/bins.jsonl
+          ./exp/wintunexp.exe -rounds 6 -xray "$PWD/exp/xray.exe" -luch "$PWD/exp/luch-core.exe" 2>&1 | Tee-Object -FilePath exp/bins.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:

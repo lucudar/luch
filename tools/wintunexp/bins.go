@@ -128,13 +128,19 @@ func (p *coreProc) stop(kind string, kill bool) time.Duration {
 }
 
 func binExperiment(xrayBin, luchBin string, rounds int) {
-	type sc struct{ kind, bin string; kill bool; name string }
+	type sc struct {
+		kind, bin string
+		kill      bool
+		name      string
+	}
 	scs := []sc{{"xray", xrayBin, true, "xray.exe kill"}, {"luch", luchBin, false, "luch-core stop"}, {"luch", luchBin, true, "luch-core kill"}}
 	res := map[string][]float64{}
 	enc := json.NewEncoder(os.Stdout)
-	for _, gap := range []int{700, 3000} {
-		for r := 0; r <= rounds; r++ {
-			for _, s := range scs {
+	// Each scenario runs its rounds back to back, so the adapter before each start was
+	// removed the same way (round 0 follows the previous scenario: not counted).
+	for _, gap := range []int{700, 1500} {
+		for _, s := range scs {
+			for r := 0; r <= rounds; r++ {
 				p, err := startCore(s.kind, s.bin)
 				if err != nil {
 					fmt.Println("start:", err)
