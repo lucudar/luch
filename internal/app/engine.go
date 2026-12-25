@@ -400,11 +400,14 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	return nil
 }
 
-// reusable returns the running connection when the next one can reuse it on luch-core:
-// same mode, same auto/manual choice, the core alive. Then a click on another server or a
-// changed setting moves the running core in place (switchInPlace) instead of tearing the
-// session down: the TUN adapter, our kill switch filters and the local ports stay. Must
-// hold connectMu.
+// reusable returns the running connection when the next one can reuse it: same mode, same
+// auto/manual choice, the core alive. Then a click on another server or a changed setting
+// changes the core inside the session (switchInPlace -> switchTo: luch-core in place,
+// xray.exe a new process) instead of tearing the session down: our kill switch filters stay
+// closed the whole time (0.3.4 opened them for a moment on every manual switch: teardown
+// lifted the guard before the new connection closed it again, and windows-check corecmp saw
+// packets leave the physical adapter), the local ports stay, and with luch-core the TUN
+// adapter too. Must hold connectMu.
 func (a *App) reusable(serverID string) *connection {
 	a.mu.Lock()
 	c := a.conn
@@ -419,24 +422,21 @@ func (a *App) reusable(serverID string) *connection {
 	c.mu.Lock()
 	inst := c.inst
 	c.mu.Unlock()
-	ap, ok := inst.(core.Applier)
-	if !ok {
-		return nil
+	if inst == nil {
+		return nil // between cores (a restart is under way): connect afresh
 	}
 	select {
-	case <-ap.Done():
+	case <-inst.Done():
 		return nil
 	default:
-	}
-	if settings.Engine != "luch" || a.opt.Luch == nil || !a.opt.Luch.Installed() {
-		return nil
 	}
 	return c
 }
 
-// switchInPlace is connectAttempt for a running luch-core connection (reusable): the
-// server (or settings) change is applied with switchTo, which tries the core in place
-// first. A failure ends the connection with the error, as a failed connect does.
+// switchInPlace is connectAttempt for a running connection (reusable): the server (or
+// settings) change is applied with switchTo, which tries luch-core in place first and
+// otherwise starts a new core with the kill switch held. A failure ends the connection with
+// the error, as a failed connect does.
 func (a *App) switchInPlace(p *pendingConnect, ctx context.Context, cancel context.CancelFunc, c *connection, serverID string) error {
 	defer cancel() // this attempt's own context is not the connection's
 	a.mu.Lock()
