@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -79,11 +80,15 @@ func TestManualSwitchKeepsKillSwitchClosed(t *testing.T) {
 	}
 	s = a.GetSettings()
 	s.SiteRules = []model.SiteRule{{Value: "example.org", Action: "direct"}}
+	starts := rc.starts()
 	if err := a.SaveSettings(s); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(500 * time.Millisecond) // the settings reconnect runs in the background
-	waitFor(t, "on after the settings change", 10*time.Second, func() bool { return a.GetStatus().State == model.StateOn })
+	// The settings reconnect runs in the background: wait until it has really run (a new
+	// core with the new rules, xray.exe) and the connection is on again.
+	waitFor(t, "reconnected after the settings change", 10*time.Second, func() bool {
+		return rc.starts() > starts && a.GetStatus().State == model.StateOn && strings.Contains(string(rc.last()), "example.org")
+	})
 	close(stop)
 	<-done
 	if opened.Load() {

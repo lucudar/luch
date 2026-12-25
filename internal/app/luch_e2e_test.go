@@ -220,9 +220,19 @@ func TestLuchCoreSwitchInPlace(t *testing.T) {
 		t.Fatalf("traffic via B after switch: %d %v", n, err)
 	}
 
-	// 2. A route change (site rule): in place, nothing replaced but the rules.
+	// 2. A route change (site rules): in place, nothing replaced but the rules. A live flow
+	// through B whose target becomes "block" is closed; a new connection to it does not
+	// reach the server; other targets still go through B.
+	nB := relayB.conns.Load()
+	viaB2, err := socksDial(conn(), "203.0.113.82:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viaB2.Close()
+	viaB2.Write([]byte("GET /blob HTTP/1.1\r\nHost: 203.0.113.82\r\n"))
+	waitFor(t, "flow to .82 through B", 5*time.Second, func() bool { return relayB.conns.Load() >= nB+1 })
 	st = a.GetSettings()
-	st.SiteRules = []model.SiteRule{{Value: "example.org", Action: "direct"}}
+	st.SiteRules = []model.SiteRule{{Value: "example.org", Action: "direct"}, {Value: "203.0.113.82", Action: "block"}}
 	logMu.Lock()
 	seen := len(logs)
 	logMu.Unlock()
@@ -246,6 +256,21 @@ func TestLuchCoreSwitchInPlace(t *testing.T) {
 	}
 	if err := echoRound(direct, "after route change"); err != nil {
 		t.Fatalf("direct connection cut by a route change: %v", err)
+	}
+	if !closedSoon(viaB2, 3*time.Second) {
+		t.Fatal("live flow whose rule became «block» not closed within 3 s")
+	}
+	nB = relayB.conns.Load()
+	if c, err := socksDial(conn(), "203.0.113.82:80"); err == nil {
+		c.Write([]byte("GET /blob HTTP/1.1\r\nHost: 203.0.113.82\r\n\r\n"))
+		time.Sleep(700 * time.Millisecond)
+		c.Close()
+	}
+	if got := relayB.conns.Load(); got != nB {
+		t.Fatalf("new connection to a blocked target reached the server (%d -> %d)", nB, got)
+	}
+	if n, err := fetchVia(conn(), testURL, 10*time.Second); err != nil || n != int64(len(payload)) || relayB.conns.Load() == nB {
+		t.Fatalf("other traffic not through B after the route change: %d %v", n, err)
 	}
 
 	// 3. Back to xray.exe: a new process (and the old way of switching), then luch again.

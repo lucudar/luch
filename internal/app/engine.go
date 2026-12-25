@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -28,8 +29,10 @@ import (
 type connection struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	auto   bool
-	mode   string
+	// auto: the server is chosen by Luch. A switch between "Авто" and a server picked by
+	// hand changes it inside the running session (switchInPlace), so it is atomic.
+	auto atomic.Bool
+	mode string
 
 	socksPort, httpPort, apiPort int
 	user, pass                   string
@@ -232,12 +235,12 @@ func (a *App) alreadyOn(serverID string) bool {
 		return false
 	}
 	if serverID == "" {
-		return c.auto
+		return c.auto.Load()
 	}
 	c.mu.Lock()
 	id := c.server.ID
 	c.mu.Unlock()
-	return !c.auto && id == serverID
+	return !c.auto.Load() && id == serverID
 }
 
 func (a *App) isCancelled(p *pendingConnect) bool {
@@ -259,7 +262,10 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	if c := a.reusable(serverID); c != nil {
 		return a.switchInPlace(p, ctx, cancel, c, serverID)
 	}
-	a.disconnectLocked(false)
+	// Not reusable (another mode, TUN <-> proxy): the old connection goes, but with the
+	// kill switch on its closed filters (or the system proxy at its dead port) are held
+	// until the new connection has closed the network its own way (releaseHeld).
+	a.replaceLocked()
 
 	a.mu.Lock()
 	settings := a.st.Settings
@@ -268,7 +274,8 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	a.saveLocked()
 	a.mu.Unlock()
 
-	c := &connection{ctx: ctx, cancel: cancel, auto: serverID == "", mode: settings.Mode}
+	c := &connection{ctx: ctx, cancel: cancel, mode: settings.Mode}
+	c.auto.Store(serverID == "")
 	var tried model.Server
 	fail := func(err error) error {
 		cancel()
@@ -280,18 +287,20 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 			a.logf("app", "подключение отменено")
 			return err
 		}
+		held := a.heldNet()
 		a.setStatus(func(s *model.Status) {
 			s.State = model.StateError
 			s.Step = stepOf(err, StepCore)
-			s.Error = err.Error()
-			s.NetBlocked = false
+			s.Error = err.Error() + heldNote(held)
+			s.NetBlocked = held
 			s.Up, s.Down = 0, 0
 		})
 		a.logf("app", "ошибка: %v", err)
 		return err
 	}
+	heldNow := a.heldNet()
 	a.setStatus(func(s *model.Status) {
-		*s = model.Status{State: model.StateConnecting, Step: StepSub, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
+		*s = model.Status{State: model.StateConnecting, Step: StepSub, UpTotal: s.UpTotal, DownTotal: s.DownTotal, NetBlocked: heldNow}
 	})
 
 	if c.mode == "tun" {
@@ -302,8 +311,15 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
 			cancel()
+			held := a.heldNet()
 			a.setStatus(func(s *model.Status) {
 				*s = model.Status{State: model.StateOff, ServerID: serverID, NeedAdmin: true, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
+				if held {
+					// The kill switch still holds the network closed (the previous
+					// connection's): not "off", so «Отключить» is there to open it.
+					s.State, s.NetBlocked = model.StateError, true
+					s.Error = "Для TUN нужны права администратора." + heldNote(true)
+				}
 			})
 			a.logf("app", "TUN: нужны права администратора, спрашиваю, перезапустить ли Luch от администратора")
 			return nil
@@ -329,7 +345,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	// ports stay open to programs on this PC (random ports, 127.0.0.1 only). The UI says so.
 
 	var server model.Server
-	if c.auto {
+	if c.auto.Load() {
 		server, err = a.pickServer(ctx, nil, "")
 	} else {
 		server, err = a.serverByID(serverID)
@@ -350,10 +366,14 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		a.step(model.StateConnecting, StepCheck, "Проверяю, что трафик программ идёт через TUN")
 		if err := a.checkTun(ctx, c); err != nil {
 			a.logf("app", "TUN не пропустил трафик, откатываю: %v", err)
-			if cd := (errCoreDied{}); errors.As(err, &cd) {
-				return fail(atStep(StepCore, fmt.Errorf("%w. Всё отключено, интернет работает как до подключения", cd)))
+			rolled := "Всё отключено, интернет работает как до подключения"
+			if a.ksOn() {
+				rolled = "Подключение отменено"
 			}
-			return fail(atStep(StepCheck, fmt.Errorf("TUN поднялся, но трафик через него не пошёл за %d с: %w. Всё отключено, интернет работает как до подключения; режим «Системный прокси» должен работать", int(a.opt.TunCheckTimeout.Seconds()), err)))
+			if cd := (errCoreDied{}); errors.As(err, &cd) {
+				return fail(atStep(StepCore, fmt.Errorf("%w. %s", cd, rolled)))
+			}
+			return fail(atStep(StepCheck, fmt.Errorf("TUN поднялся, но трафик через него не пошёл за %d с: %w. %s; режим «Системный прокси» должен работать", int(a.opt.TunCheckTimeout.Seconds()), err, rolled)))
 		}
 		// With the kill switch on, startOn closed the network with our own filters before
 		// the core started, so this check already ran under them.
@@ -368,6 +388,9 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		default:
 			c.setSys(true)
 		}
+		// The system proxy points at the new connection: the previous connection's closed
+		// filters (TUN -> proxy with the kill switch) are no longer needed.
+		a.releaseHeld("прокси нового подключения включён", !c.sysOn())
 	}
 	a.mu.Lock()
 	a.conn = c
@@ -404,8 +427,9 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	return nil
 }
 
-// reusable returns the running connection when the next one can reuse it: same mode, same
-// auto/manual choice, the core alive. Then a click on another server or a changed setting
+// reusable returns the running connection when the next one can reuse it: the same mode
+// (auto <-> manual is changed inside the session; a core that exited, froze or is between
+// restarts is restarted inside it by switchTo). Then a click on another server or a changed setting
 // changes the core inside the session (switchInPlace -> switchTo: luch-core in place,
 // xray.exe a new process) instead of tearing the session down: our kill switch filters stay
 // closed the whole time (0.3.4 opened them for a moment on every manual switch: teardown
@@ -417,23 +441,15 @@ func (a *App) reusable(serverID string) *connection {
 	c := a.conn
 	settings := a.st.Settings
 	a.mu.Unlock()
-	if c == nil || c.ctx.Err() != nil || c.mode != settings.Mode || c.auto != (serverID == "") {
+	if c == nil || c.ctx.Err() != nil || c.mode != settings.Mode {
 		return nil
 	}
 	if c.mode == "tun" && c.elev == nil {
 		return nil
 	}
-	c.mu.Lock()
-	inst := c.inst
-	c.mu.Unlock()
-	if inst == nil {
-		return nil // between cores (a restart is under way): connect afresh
-	}
-	select {
-	case <-inst.Done():
-		return nil
-	default:
-	}
+	// The core may be gone (exited, or nil between cores after a failed restart) or frozen
+	// (dead): switchTo then starts a new core inside the session (see switchTo), with the
+	// kill switch held, instead of a teardown that would open the network for a moment.
 	return c
 }
 
@@ -449,13 +465,17 @@ func (a *App) switchInPlace(p *pendingConnect, ctx context.Context, cancel conte
 	a.mu.Unlock()
 	var server model.Server
 	var err error
-	if c.auto {
+	auto := serverID == ""
+	if auto {
 		server, err = a.pickServer(ctx, nil, "")
 	} else {
 		server, err = a.serverByID(serverID)
 	}
 	if err == nil && ctx.Err() == nil {
-		err = a.switchTo(c, server, "Переключаю: "+nameOr(server.Name, server.Address))
+		if c.auto.Swap(auto) != auto {
+			a.logf("app", "выбор сервера: %s, в том же сеансе", map[bool]string{true: "«Авто»", false: "вручную"}[auto])
+		}
+		err = a.switchToCtx(ctx, c, server, "Переключаю: "+nameOr(server.Name, server.Address))
 	}
 	if err == nil && ctx.Err() == nil {
 		return nil
@@ -474,11 +494,12 @@ func (a *App) switchInPlace(p *pendingConnect, ctx context.Context, cancel conte
 	a.mu.Unlock()
 	c.cancel()
 	a.teardown(c, false)
+	held := a.heldNet()
 	a.setStatus(func(s *model.Status) {
 		s.State = model.StateError
 		s.Step = stepOf(err, StepCore)
-		s.Error = err.Error()
-		s.NetBlocked = false
+		s.Error = err.Error() + heldNote(held)
+		s.NetBlocked = held
 		s.Up, s.Down = 0, 0
 	})
 	a.logf("app", "ошибка: %v", err)
@@ -551,7 +572,8 @@ func (a *App) disconnectLocked(announce bool) {
 		a.teardown(c, true)
 		a.logf("app", "отключено")
 	}
-	if announce || c != nil {
+	held := a.releaseHeld("«Отключить» или выход", true)
+	if announce || c != nil || held {
 		a.setStatus(func(s *model.Status) {
 			*s = model.Status{State: model.StateOff, UpTotal: s.UpTotal, DownTotal: s.DownTotal}
 		})
@@ -573,17 +595,31 @@ func (a *App) teardown(c *connection, openNet bool) {
 	if sb != nil {
 		_ = sb.inst.Stop()
 	}
+	keep := !openNet && a.ksOn()
 	if c.sysOn() {
-		if err := a.opt.SysProxy.Restore(); err != nil {
+		if keep {
+			// Kill switch: the system proxy keeps pointing at the stopped core's port, so
+			// programs that follow it stay off the network until the next connection or
+			// «Отключить» (releaseHeld).
+			a.hold(nil, true)
+		} else if err := a.opt.SysProxy.Restore(); err != nil {
 			a.logf("app", "не удалось вернуть системный прокси: %v", err)
 		}
 		c.setSys(false)
 	}
 	if c.elev != nil {
-		if openNet {
-			_ = c.elev.Guard().Unblock()
+		switch {
+		case keep && c.elev.Guard().Blocked():
+			// Kill switch: our filters stay closed after this connection (a failed switch,
+			// TUN -> proxy, a failed connect): only «Отключить», exit or the next
+			// connection's own closed filters lift them.
+			a.hold(c.elev, false)
+		default:
+			if openNet {
+				_ = c.elev.Guard().Unblock()
+			}
+			_ = c.elev.Close()
 		}
-		_ = c.elev.Close()
 		c.elev = nil
 	}
 }
@@ -865,6 +901,12 @@ func (a *App) launch(c *connection, p *plan) error {
 		stopSB()
 		return errors.New("kill switch: не удалось закрыть сеть вне туннеля, подключение отменено")
 	}
+	if c.mode == "tun" && settings.KillSwitch && c.elev != nil {
+		// This connection's own filters hold the network closed now: the previous
+		// connection's (held through a failure or a mode change) can go. Before the core
+		// starts: their permits name the previous TUN, and they would block this one.
+		a.releaseHeld("фильтры нового TUN закрыли сеть", true)
+	}
 	t0 := time.Now()
 	coreName := "xray"
 	if p.luch {
@@ -942,7 +984,7 @@ func (a *App) watchSingbox(c *connection, sb *singRun, xi core.Instance) {
 // connection is not on luch-core or the change needs a new process (the caller restarts
 // the core as before); handled with an error: the config was refused, the core still runs
 // the previous one.
-func (a *App) applyHot(c *connection, server model.Server) (handled bool, err error) {
+func (a *App) applyHot(ctx context.Context, c *connection, server model.Server) (handled bool, err error) {
 	c.mu.Lock()
 	inst := c.inst
 	c.mu.Unlock()
@@ -970,7 +1012,16 @@ func (a *App) applyHot(c *connection, server model.Server) (handled bool, err er
 	if p.ready {
 		asset = p.geoDir
 	}
-	res, err := ap.Apply(c.ctx, p.cfg, asset)
+	actx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() { // the connection's end (Disconnect, exit) cancels it too
+		select {
+		case <-c.ctx.Done():
+			stop()
+		case <-actx.Done():
+		}
+	}()
+	res, err := ap.Apply(actx, p.cfg, asset)
 	var rs *core.RestartError
 	if errors.As(err, &rs) {
 		p.stopSB()
@@ -1227,6 +1278,12 @@ func (a *App) isCurrent(c *connection) bool {
 // switchTo replaces the running core with one for server. With the kill switch on, the
 // network stays closed for the gap. Must hold connectMu.
 func (a *App) switchTo(c *connection, server model.Server, why string) error {
+	return a.switchToCtx(c.ctx, c, server, why)
+}
+
+// switchToCtx is switchTo for one attempt: ctx (the click's) also cancels a luch-core
+// apply still waiting for its answer, so a newer click or «Отключить» does not wait for it.
+func (a *App) switchToCtx(ctx context.Context, c *connection, server model.Server, why string) error {
 	a.mu.Lock()
 	ks := a.st.Settings.KillSwitch
 	a.mu.Unlock()
@@ -1237,9 +1294,16 @@ func (a *App) switchTo(c *connection, server model.Server, why string) error {
 	}
 	c.mu.Lock()
 	c.switchN++
+	wasDead := c.dead
 	c.dead = false
 	c.mu.Unlock()
-	hot, err := a.applyHot(c, server)
+	hot, err := false, error(nil)
+	if wasDead {
+		// The core stopped passing traffic: a fresh process, not an apply into it.
+		a.logf("app", "ядро не пропускало трафик: запускаю новый процесс, не меняю на месте")
+	} else {
+		hot, err = a.applyHot(ctx, c, server)
+	}
 	if hot && err != nil {
 		a.resolve.forget(a.dialHosts(server)...)
 		return err
@@ -1412,7 +1476,7 @@ func (a *App) recover(c *connection) {
 		c.mu.Lock()
 		srv := c.server
 		c.mu.Unlock()
-		if attempt == 3 && c.auto {
+		if attempt == 3 && c.auto.Load() {
 			if s, err := a.pickServer(c.ctx, nil, srv.ID); err == nil {
 				srv = s
 			}
@@ -1494,7 +1558,7 @@ func (a *App) monitor(c *connection) {
 		if h := a.coreHealth(c); h != "" {
 			a.logf("app", "luch-core: %s", h) // which stage the flows through it failed at
 		}
-		if !c.auto {
+		if !c.auto.Load() {
 			// A server picked by hand is never replaced: reconnect to it once, then say so.
 			if !c.isDead() {
 				a.reviveOrDie(c, srv, p, "Выбранный сервер не пропускает трафик: "+p.Reason+". Включите «Авто», чтобы клиент сам переключался, или «Отключить», чтобы вернуть обычный интернет.")

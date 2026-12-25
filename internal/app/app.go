@@ -116,6 +116,11 @@ type Options struct {
 // App is the Wails service.
 type App struct {
 	opt Options
+	// held: the kill switch kept closed between connections (killhold.go), under mu
+	held heldGuard
+	// saveMu: one SaveSettings at a time, so each applies against the settings before it
+	// and they commit in the order they were called
+	saveMu sync.Mutex
 	// hyPending: subscriptions holding Hysteria servers the previous version could not
 	// parse, still to be downloaded again (hyrevive.go); hyRetried: the one retry after
 	// connecting was used.
@@ -773,6 +778,8 @@ func (a *App) SaveSettings(s model.Settings) error {
 	if s.HyUpMbps < 0 || s.HyDownMbps < 0 || s.HyUpMbps > 100000 || s.HyDownMbps > 100000 {
 		return errors.New("скорость Hysteria: от 0 до 100000 Мбит/с")
 	}
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	a.mu.Lock()
 	old := a.st.Settings
 	a.mu.Unlock()
@@ -792,6 +799,14 @@ func (a *App) SaveSettings(s model.Settings) error {
 	a.mu.Unlock()
 	if staleAsk {
 		a.setStatus(func(st *model.Status) { st.NeedAdmin = false })
+	}
+	if !s.KillSwitch && a.releaseHeld("kill switch выключен в настройках", true) && !connected {
+		a.setStatus(func(st *model.Status) {
+			st.NetBlocked = false
+			if st.State == model.StateError {
+				*st = model.Status{State: model.StateOff, UpTotal: st.UpTotal, DownTotal: st.DownTotal}
+			}
+		})
 	}
 	if a.opt.OnSettings != nil {
 		a.opt.OnSettings(old, s)
