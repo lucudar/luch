@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|tunbusy|dnsreauth|tunreauth|fwapp|tunmtu|corecmp|soak|window|cleanup|marker")
+	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|tunbusy|dnsreauth|tunreauth|fwapp|tunmtu|udpcone|corecmp|soak|window|cleanup|marker")
 	coreDir  = flag.String("core", "", "folder with xray.exe, wintun.dll, sing-box.exe used by the client")
 	outDir   = flag.String("out", "wincheck-out", "logs and results")
 	exePath  = flag.String("exe", "", "Luch.exe (window step)")
@@ -158,6 +158,8 @@ func main() {
 			fwAppStep()
 		case "tunmtu":
 			tunMTUStep()
+		case "udpcone":
+			udpConeStep()
 		default:
 			fail("args", "unknown step %q", *step)
 		}

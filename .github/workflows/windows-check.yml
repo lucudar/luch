@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu udpcone window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu udpcone window"
       engine:
         description: "Core that carries the client's connections: xray (xray.exe, as 0.3.4) or luch (luch-core.exe)"
         required: false
@@ -172,6 +172,12 @@ jobs:
         timeout-minutes: 7
         continue-on-error: true
         run: ./wincheck.exe -step tunmtu -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 360s; exit $LASTEXITCODE
+
+      - name: UDP from one local port through the TUN (full-cone within a route; direct->VPN and VPN->DNS kept apart; VLESS, Hysteria 2)
+        if: always() && contains(github.event.inputs.steps, 'udpcone')
+        timeout-minutes: 6
+        continue-on-error: true
+        run: ./wincheck.exe -step udpcone -engine "${{ github.event.inputs.engine || 'xray' }}" -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')
