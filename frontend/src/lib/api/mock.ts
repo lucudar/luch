@@ -360,7 +360,9 @@ export function createMock(scenario: string): Api {
     },
     async UpdateCore() { await wait(900); return 'Xray 26.12.22'; },
     async GetLogs(n) { return structuredClone(logLines.slice(-n)); },
-    async ExportDiagnostics() { await wait(400); return 'C:\\Users\\user\\Desktop\\luch-diagnostics-2026-12-23.zip'; },
+    async ExportDiagnostics() { await wait(1400); return 'C:\\Users\\user\\Desktop\\Luch-otchet-20261225-120000.txt'; },
+    async GetReportProgress() { return { busy: true, text: 'Измеряем скорость и задержку…' }; },
+    async RevealFile(_path: string) { /* No native shell in the browser mock. */ },
 
     on(event, cb) {
       if (!listeners.has(event)) listeners.set(event, new Set());

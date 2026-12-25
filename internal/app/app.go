@@ -119,11 +119,15 @@ type App struct {
 	// hyPending: subscriptions holding Hysteria servers the previous version could not
 	// parse, still to be downloaded again (hyrevive.go); hyRetried: the one retry after
 	// connecting was used.
-	hyPending map[string]bool
-	hyRetried bool
-	store     *store.Store
-	logs      *logRing
-	prober    *prober.Prober
+	hyPending      map[string]bool
+	hyRetried      bool
+	store          *store.Store
+	logs           *logRing
+	prober         *prober.Prober
+	reportHistory  reportHistory
+	reportMu       sync.Mutex
+	reportProgress ReportProgress
+	reportPath     string
 
 	mu      sync.Mutex
 	st      store.State
@@ -363,7 +367,13 @@ func Shutdown(a *App) {
 	}
 }
 
-func (a *App) logf(src, format string, args ...any) { a.logs.add(src, fmt.Sprintf(format, args...)) }
+func (a *App) logf(src, format string, args ...any) {
+	text := fmt.Sprintf(format, args...)
+	if src == "app" {
+		a.reportHistory.log(a.redact.Redact(text))
+	}
+	a.logs.add(src, text)
+}
 
 // cloneState deep-copies the state (maps and slices) for writing outside a.mu.
 func cloneState(st store.State) store.State {
@@ -1087,76 +1097,6 @@ func (a *App) lastProbes() map[string]model.Probe {
 
 // GetLogs returns the last n log lines (keys already removed).
 func (a *App) GetLogs(n int) []string { return a.logs.last(n) }
-
-// ExportDiagnostics writes a text report without keys, UUIDs or subscription URLs and
-// returns its path.
-func (a *App) ExportDiagnostics() (string, error) {
-	var b strings.Builder
-	ver, verr := a.CoreVersion()
-	fmt.Fprintf(&b, "%s %s, %s/%s\n", brand.Name, brand.Version, runtime.GOOS, runtime.GOARCH)
-	fmt.Fprintf(&b, "Xray: %s %v\n", ver, errOrEmpty(verr))
-	if a.opt.SingBox != nil {
-		sv, serr := a.opt.SingBox.Version(a.ctx())
-		fmt.Fprintf(&b, "sing-box: %s %v\n", sv, errOrEmpty(serr))
-	}
-	fmt.Fprintf(&b, "Права администратора: %v\n", a.opt.IsAdmin())
-	st := a.GetStatus()
-	fmt.Fprintf(&b, "Статус: %s, шаг: %s, ошибка: %s, сеть закрыта: %v\n", st.State, st.Step, st.Error, st.NetBlocked)
-	s := a.GetSettings()
-	fmt.Fprintf(&b, "Настройки: режим=%s killswitch=%v autoconnect=%v hwid=%v fingerprint=%s fragment=%s правил приложений=%d сервер=%s\n",
-		s.Mode, s.KillSwitch, s.AutoConnect, s.SendHWID, s.Fingerprint, s.Fragment, len(s.AppRules), map[bool]string{true: "авто", false: "выбран вручную"}[s.ServerID == ""])
-	a.mu.Lock()
-	fmt.Fprintf(&b, "Подписок: %d, серверов: %d, профилей: %d\n", len(a.st.Subscriptions), len(a.st.Servers), len(a.st.Profiles))
-	byState := map[string]int{}
-	type row struct{ label, fam, state, reason string }
-	var rows []row
-	for _, srv := range a.st.Servers {
-		p := a.st.Probes[a.opt.NetworkID()][srv.ID]
-		byState[nameOr(p.State, "не проверен")]++
-		rows = append(rows, row{a.redact.Label(srv.Address), prober.Family(srv) + " " + srv.Protocol, nameOr(p.State, "-"), p.Reason})
-	}
-	a.mu.Unlock()
-	fmt.Fprintf(&b, "Пробы в этой сети: %v\n", byState)
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].fam != rows[j].fam {
-			return rows[i].fam < rows[j].fam
-		}
-		return rows[i].label < rows[j].label
-	})
-	b.WriteString("  (метка сервера в журнале, транспорт, результат, причина)\n")
-	for _, r := range rows {
-		fmt.Fprintf(&b, "  %-12s %-28s %-8s %s\n", r.label, r.fam, r.state, r.reason)
-	}
-	a.mu.Lock()
-	c := a.conn
-	a.mu.Unlock()
-	if c != nil {
-		c.mu.Lock()
-		fmt.Fprintf(&b, "Подключение: режим=%s ядро=%s sing-box=%v фрагментация=%v интерфейс=%q переключений=%d\n",
-			c.mode, nameOr(c.server.Core, "xray"), c.sb != nil, c.fragment, c.bindIface, c.switchN)
-		if c.mode == "tun" {
-			fmt.Fprintf(&b, "Подсети TUN: %s\n", a.curTun())
-		}
-		c.mu.Unlock()
-		if c.elev != nil {
-			fmt.Fprintf(&b, "Kill switch (наши фильтры WFP): закрыто=%v\n", c.elev.Guard().Blocked())
-		}
-		if h := a.coreHealth(c); h != "" {
-			fmt.Fprintf(&b, "luch-core: %s\n", h)
-		}
-	}
-	b.WriteString("\nСеть (адаптеры, маршруты, DNS):\n")
-	b.WriteString(netDiag())
-	b.WriteString("\nЖурнал:\n")
-	for _, l := range a.logs.last(1000) {
-		b.WriteString(l + "\n")
-	}
-	path := filepath.Join(a.store.Dir(), "diagnostics-"+time.Now().Format("20060102-150405")+".txt")
-	if err := os.WriteFile(path, []byte(a.redact.Redact(b.String())), 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
-}
 
 // ---- helpers ----
 

@@ -25,6 +25,8 @@ export interface Api {
   UpdateCore(): Promise<string | void>;
   GetLogs(n: number): Promise<(LogLine | string)[]>;
   ExportDiagnostics(): Promise<string>;
+  GetReportProgress(): Promise<{ busy: boolean; text: string }>;
+  RevealFile(path: string): Promise<void>;
   /** Optional (not in the contract yet): last probe per server, so the list is filled on start. */
   GetProbes?(): Promise<Probe[]>;
   // 0.3.0

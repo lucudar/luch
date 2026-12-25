@@ -123,7 +123,7 @@ func TestLuchCoreRenewOnNetworkChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	diag, _ := os.ReadFile(path)
-	if !bytes.Contains(diag, []byte("luch-core: неудачные соединения по стадиям")) || !bytes.Contains(diag, []byte("обновлений соединений 1")) {
+	if !bytes.Contains(diag, []byte("Счётчики luch-core: неудачные соединения по стадиям")) || !bytes.Contains(diag, []byte("обновлений соединений 1")) {
 		t.Fatalf("diagnostics without the core's counters:\n%s", diag[:min(len(diag), 1500)])
 	}
 }
