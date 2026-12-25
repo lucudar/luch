@@ -86,6 +86,8 @@ export interface Settings {
   runAsAdmin?: boolean;
   handleLinks?: boolean;
   notify?: boolean;
+  // feat/luch-core: '' | 'xray' = xray.exe as up to 0.3.4, 'luch' = luch-core.exe
+  engine?: '' | 'xray' | 'luch';
 }
 
 export interface SiteRule {

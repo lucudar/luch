@@ -109,6 +109,11 @@ type Settings struct {
 	RunAsAdmin  bool       `json:"runAsAdmin"`  // always start elevated (scheduled task)
 	HandleLinks bool       `json:"handleLinks"` // register happ:// incy:// luch:// links from the browser
 	Notify      bool       `json:"notify"`      // desktop notification on server switch
+	// Engine is the core that carries the connection: "" or "xray" = xray.exe, a new
+	// process for every start and switch (up to 0.3.4); "luch" = luch-core.exe, our own
+	// core on the Xray library that keeps the TUN adapter, DNS and process for the whole
+	// session and applies server and route changes in place.
+	Engine string `json:"engine"`
 }
 
 const (

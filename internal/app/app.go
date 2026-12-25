@@ -750,6 +750,11 @@ func (a *App) SaveSettings(s model.Settings) error {
 			return fmt.Errorf("правило для %s: действие proxy, direct или block", r.Value)
 		}
 	}
+	switch s.Engine {
+	case "", "xray", "luch":
+	default:
+		return errors.New("ядро: xray или luch")
+	}
 	if s.HyUpMbps < 0 || s.HyDownMbps < 0 || s.HyUpMbps > 100000 || s.HyDownMbps > 100000 {
 		return errors.New("скорость Hysteria: от 0 до 100000 Мбит/с")
 	}
@@ -795,7 +800,7 @@ func (a *App) SaveSettings(s model.Settings) error {
 }
 
 func connectionShapeChanged(a, b model.Settings) bool {
-	if a.Mode != b.Mode || a.ProfileID != b.ProfileID || a.ServerID != b.ServerID || a.Fingerprint != b.Fingerprint || a.Fragment != b.Fragment {
+	if a.Mode != b.Mode || a.ProfileID != b.ProfileID || a.ServerID != b.ServerID || a.Fingerprint != b.Fingerprint || a.Fragment != b.Fragment || a.Engine != b.Engine {
 		return true
 	}
 	// In TUN the kill switch shapes the core's own WFP leak filters; in proxy mode it is
