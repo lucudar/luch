@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"luch/internal/model"
@@ -107,7 +108,26 @@ func ksPathsStep() {
 			}
 			return nil
 		}
+		holdCore := func() func() {
+			_, names := cmpPIDs(f.servers)
+			if len(names) != 1 {
+				panic(fmt.Sprintf("expected exactly one client core name, got %v", names))
+			}
+			src := filepath.Join(*coreDir, names[0])
+			dst := src + ".kspaths-off"
+			if err := os.Rename(src, dst); err != nil {
+				panic(err)
+			}
+			restore := func() { _ = os.Rename(dst, src) }
+			atCleanup(restore)
+			return restore
+		}
+		// Like proxyStep, hold the executable aside so the watchdog cannot
+		// recover before the next click and turn a dead-core test into a live
+		// server switch. The running fixture servers are unaffected.
+		restore := holdCore()
 		protected("tun_core_killed", kill, false, false)
+		restore()
 		protected("click_after_core_exit", func() error { return h.app.Connect(a.ID) }, true, false)
 		setMode := func(mode string) error {
 			h.mu.Lock()
@@ -156,12 +176,17 @@ func ksPathsStep() {
 			logf("INFO %s: stable system proxy does not capture arbitrary UDP or proxy-ignoring TCP (same contract as 0.3.4)", op)
 		}
 		info("stable_proxy_raw_canaries_info")
+		restore = holdCore()
 		err := kill()
 		expect(err == nil, "kill proxy core", "%v", err)
 		// Do not wait for automatic restart. The installed system proxy must
 		// fail rather than silently fall back to direct traffic.
 		proxyHTTPS(false)
+		expect(waitFor(12*time.Second, func() bool {
+			return h.app.GetStatus().State == model.StateError
+		}), "proxy watchdog exhausted while core held aside", "%+v", h.app.GetStatus())
 		info("dead_proxy_raw_canaries_info")
+		restore()
 		last = read() // Stable proxy raw bypass is outside the TUN contract.
 		protected("proxy_to_tun_transition", func() error { return setMode("tun") }, true, false)
 		// Stop a separate peer only now, so auto selection above has two live
