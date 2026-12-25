@@ -44,7 +44,7 @@ func tunMTUStep() {
 	}
 	vless := startRedirectServer(phys, ip, tcpPort, udpPort)
 	defer func() { _ = vless.cmd.Process.Kill(); _ = vless.cmd.Wait() }()
-	hy2, err := startRedirectHy2(ip, tcpPort, udpPort)
+	hy2, err := startRedirectHy2(phys, ip, tcpPort, udpPort)
 	if !expect(err == nil, "Hysteria 2 redirect server", "%v", err) {
 		return
 	}
@@ -201,7 +201,7 @@ func bulkDownload(conns int, d time.Duration) float64 {
 
 // startRedirectHy2: an Xray Hysteria 2 server that, like startRedirectServer, sends
 // reauthTarget:80 to the download server and reauthTarget:7 to the echo server.
-func startRedirectHy2(ip netip.Addr, tcpPort, udpPort int) (*testServer, error) {
+func startRedirectHy2(phys string, ip netip.Addr, tcpPort, udpPort int) (*testServer, error) {
 	port := freeUDPPort()
 	dir := filepath.Join(*outDir, "server-hy2-redirect")
 	_ = os.MkdirAll(dir, 0o755)
@@ -223,7 +223,8 @@ func startRedirectHy2(ip netip.Addr, tcpPort, udpPort int) (*testServer, error) 
 		"inbounds": []any{map[string]any{"listen": "0.0.0.0", "port": port, "protocol": "hysteria",
 			"settings": map[string]any{"version": 2, "users": []any{map[string]any{"auth": pass}}}, "streamSettings": stream}},
 		"outbounds": []any{
-			map[string]any{"tag": "block", "protocol": "blackhole"},
+			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv4"},
+				"streamSettings": map[string]any{"sockopt": map[string]any{"interface": phys}}},
 			map[string]any{"tag": "sink", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", ip, tcpPort), "firewall": allow}},
 			map[string]any{"tag": "echo", "protocol": "freedom", "settings": map[string]any{"redirect": fmt.Sprintf("%s:%d", ip, udpPort), "firewall": allow}},
 		},
@@ -231,6 +232,7 @@ func startRedirectHy2(ip netip.Addr, tcpPort, udpPort int) (*testServer, error) 
 			map[string]any{"type": "field", "ip": []string{reauthTarget}, "port": "80", "network": "tcp", "outboundTag": "sink"},
 			map[string]any{"type": "field", "ip": []string{reauthTarget}, "port": "7", "network": "udp", "outboundTag": "echo"},
 		}},
+		"dns": map[string]any{"servers": []any{"1.1.1.1"}},
 	}
 	b, _ := json.MarshalIndent(cfg, "", " ")
 	path := filepath.Join(dir, "config.json")
