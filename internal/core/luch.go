@@ -135,13 +135,14 @@ type luchReq struct {
 }
 
 type luchReply struct {
-	ID       int64    `json:"id"`
-	OK       bool     `json:"ok"`
-	Error    string   `json:"error"`
-	Restart  bool     `json:"restart"`
-	Ms       float64  `json:"ms"`
-	Replaced []string `json:"replaced"`
-	Removed  []string `json:"removed"`
+	ID       int64           `json:"id"`
+	Stats    json.RawMessage `json:"stats"`
+	OK       bool            `json:"ok"`
+	Error    string          `json:"error"`
+	Restart  bool            `json:"restart"`
+	Ms       float64         `json:"ms"`
+	Replaced []string        `json:"replaced"`
+	Removed  []string        `json:"removed"`
 }
 
 // luchProc is one running luch-core.
@@ -307,6 +308,72 @@ func (p *luchProc) Apply(ctx context.Context, config []byte, assetDir string) (A
 		return ApplyResult{}, errors.New(rep.Error)
 	}
 	return ApplyResult{Replaced: rep.Replaced, Removed: rep.Removed, Ms: rep.Ms}, nil
+}
+
+// Renew starts a new generation of connections (network changed, computer woke up): all
+// outbounds are replaced by fresh ones, the TUN adapter, DNS and filters stay.
+func (p *luchProc) Renew(ctx context.Context) (ApplyResult, error) {
+	rep, err := p.call(ctx, luchReq{Op: "renew"}, 30*time.Second)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if !rep.OK {
+		return ApplyResult{}, errors.New(rep.Error)
+	}
+	return ApplyResult{Replaced: rep.Replaced, Ms: rep.Ms}, nil
+}
+
+// LuchStats are luch-core's counters (counts only, no addresses).
+type LuchStats struct {
+	Failed     map[string]int64 `json:"failed"` // failed outbound flows by stage: dns tcp tls auth nodata other
+	Last       string           `json:"last"`
+	LastAgoS   int64            `json:"lastAgoS"`
+	TunErrors  int64            `json:"tunErrors"`
+	UDPDrops   int64            `json:"udpDrops"`
+	UDPFlows   int64            `json:"udpFlows"`
+	Renews     int64            `json:"renews"`
+	Goroutines int              `json:"goroutines"`
+	HeapMB     float64          `json:"heapMB"`
+	UptimeS    int64            `json:"uptimeS"`
+	SockBuf    struct {
+		UDPSockets int64 `json:"udpSockets"`
+		UDPRcvMin  int   `json:"udpRcvMin"`
+		UDPRcvMax  int   `json:"udpRcvMax"`
+		UDPSndMin  int   `json:"udpSndMin"`
+		UDPSndMax  int   `json:"udpSndMax"`
+		TCPSockets int64 `json:"tcpSockets"`
+		TCPRcvMin  int   `json:"tcpRcvMin"`
+		TCPSndMin  int   `json:"tcpSndMin"`
+	} `json:"sockBuf"`
+}
+
+// Stats reads the counters.
+func (p *luchProc) Stats(ctx context.Context) (LuchStats, error) {
+	var st LuchStats
+	rep, err := p.call(ctx, luchReq{Op: "stats"}, 5*time.Second)
+	if err != nil {
+		return st, err
+	}
+	if !rep.OK {
+		return st, errors.New(rep.Error)
+	}
+	err = json.Unmarshal(rep.Stats, &st)
+	return st, err
+}
+
+// String is one line for the log and the diagnostics file.
+func (s LuchStats) String() string {
+	return fmt.Sprintf("неудачные соединения по стадиям: dns %d, tcp %d, tls %d, авторизация %d, нет данных %d, другое %d (последняя: %s %d с назад); ошибки TUN %d; UDP: потоков %d, отброшено пакетов %d; обновлений соединений %d; буферы UDP %d-%d/%d-%d байт (%d сокетов), TCP %d/%d; горутин %d, память %.0f МБ, работает %d с",
+		s.Failed["dns"], s.Failed["tcp"], s.Failed["tls"], s.Failed["auth"], s.Failed["nodata"], s.Failed["other"], nameOrDash(s.Last), s.LastAgoS,
+		s.TunErrors, s.UDPFlows, s.UDPDrops, s.Renews, s.SockBuf.UDPRcvMin, s.SockBuf.UDPRcvMax, s.SockBuf.UDPSndMin, s.SockBuf.UDPSndMax, s.SockBuf.UDPSockets,
+		s.SockBuf.TCPRcvMin, s.SockBuf.TCPSndMin, s.Goroutines, s.HeapMB, s.UptimeS)
+}
+
+func nameOrDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func (p *luchProc) remember(line string) {

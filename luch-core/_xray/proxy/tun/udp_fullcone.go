@@ -65,6 +65,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 	if found {
 		if !conn.queue.push(data) {
 			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
+			udpDrops.Add(1)
 			data.Release()
 		}
 		u.RUnlock()
@@ -93,6 +94,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 		} else {
 			conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst, route: route, gen: gen, keys: []flowKey{key}}
 			u.bySrc[src] = append(u.bySrc[src], conn)
+			udpFlows.Add(1)
 			go u.handleConnection(conn, dst)
 		}
 		u.udpConns[key] = conn
@@ -101,6 +103,7 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 	// queue the packet for the reader of the connection, or discard it
 	if !conn.queue.push(data) {
 		errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full 2")
+		udpDrops.Add(1)
 		data.Release()
 	}
 }
@@ -121,6 +124,7 @@ func (u *udpConnectionHandler) closeAll() {
 	for _, c := range conns {
 		c.queue.close()
 	}
+	udpFlows.Add(-int64(len(conns)))
 }
 
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
@@ -136,6 +140,7 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 		if c == conn {
 			list = append(list[:i:i], list[i+1:]...)
 			conn.queue.close()
+			udpFlows.Add(-1)
 			break
 		}
 	}

@@ -19,7 +19,12 @@ type UDPRouteFunc func(src, dst net.Destination) string
 var (
 	udpRoute      atomic.Pointer[UDPRouteFunc]
 	udpGeneration atomic.Uint64
+	udpDrops      atomic.Int64 // packets dropped: a flow's queue was full
+	udpFlows      atomic.Int64 // flows open now
 )
+
+// UDPStats: packets dropped so far because a flow's queue was full, and flows open now.
+func UDPStats() (drops, flows int64) { return udpDrops.Load(), udpFlows.Load() }
 
 // SetUDPRoute makes the TUN's UDP flows route-aware (nil: upstream behaviour, a flow per
 // source). luch-core sets it once its instance runs: the process has one instance.
