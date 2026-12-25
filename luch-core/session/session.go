@@ -15,6 +15,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,9 +29,12 @@ import (
 	ob "github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	routingsession "github.com/xtls/xray-core/app/router/session"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform"
+	xsession "github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/proxy/tun"
 )
 
 // ErrRestart: the change needs a new instance (and so a new process and TUN adapter).
@@ -58,6 +62,31 @@ type parsed struct {
 	outbounds map[string]string // tag -> canonical JSON
 	untagged  string            // canonical JSON of untagged outbounds, in order
 	order     []string          // outbound tags in config order
+	tunTag    string            // tag of the TUN inbound, "" without one
+}
+
+// udpRoute names where routing sends a UDP packet from the TUN (see tun.SetUDPRoute): a
+// flow from one local port is shared (full-cone) only by destinations routed the same way.
+// Sniffing is not applied here (no payload yet); a destination whose route depends on a
+// sniffed domain is judged by its address, which errs to a separate flow or to the same
+// outbound the address rules give.
+func (s *Session) udpRoute(src, dst xnet.Destination) string {
+	s.mu.Lock()
+	inst, tag, def := s.inst, s.cur.tunTag, s.cur.defaultTag()
+	s.mu.Unlock()
+	if inst == nil || inst.Router == nil {
+		return def
+	}
+	ctx := xsession.ContextWithInbound(context.Background(), &xsession.Inbound{Name: "tun", Tag: tag, Source: src})
+	ctx = xsession.ContextWithOutbounds(ctx, []*xsession.Outbound{{Target: dst, OriginalTarget: dst}})
+	r, err := inst.Router.PickRoute(routingsession.AsRoutingContext(ctx))
+	if err != nil {
+		return def // no rule matched: the default handler
+	}
+	if b := r.GetOutboundGroupTags(); len(b) > 0 {
+		return strings.Join(b, ",") + ">" + r.GetOutboundTag()
+	}
+	return r.GetOutboundTag()
 }
 
 // Build validates a config the way Start and Apply would read it, without running it.
@@ -88,7 +117,11 @@ func Start(cfg []byte, assetDir string) (*Session, error) {
 	}
 	// The TUN has its address now: per-app rules must see it as this computer's.
 	xnet.ResetLocalIPCache()
-	return &Session{inst: inst, cur: p}, nil
+	ss := &Session{inst: inst, cur: p}
+	if p.tunTag != "" {
+		tun.SetUDPRoute(ss.udpRoute)
+	}
+	return ss, nil
 }
 
 // Close stops the instance (the TUN adapter goes with it).
@@ -98,6 +131,7 @@ func (s *Session) Close() error {
 	if s.inst == nil {
 		return nil
 	}
+	tun.SetUDPRoute(nil)
 	err := s.inst.Close()
 	s.inst = nil
 	return err
@@ -186,6 +220,8 @@ func (s *Session) Apply(cfg []byte, assetDir string) (Result, error) {
 	res.Took = time.Since(t0)
 	s.cur = next
 	xnet.ResetLocalIPCache()
+	// New UDP destinations no longer join flows opened under the previous rules.
+	tun.NextUDPGeneration()
 	go closeAll(append(old, gone...))
 	return res, nil
 }
@@ -238,6 +274,15 @@ func split(cfg []byte) (parsed, error) {
 	var untagged []any
 	for k, v := range top {
 		switch k {
+		case "inbounds":
+			p.fixed[k] = canon(v)
+			list, _ := v.([]any)
+			for _, in := range list {
+				m, _ := in.(map[string]any)
+				if m["protocol"] == "tun" {
+					p.tunTag, _ = m["tag"].(string)
+				}
+			}
 		case "outbounds":
 			list, _ := v.([]any)
 			for _, o := range list {

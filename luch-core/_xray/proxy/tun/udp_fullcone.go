@@ -2,13 +2,16 @@
 // If a copy of the MPL was not distributed with this file, You can obtain one at
 // https://mozilla.org/MPL/2.0/.
 //
-// Modified by Luch from Xray-core cb0b20e proxy/tun/udp_fullcone.go: a UDP flow is keyed
-// by source AND destination (was: source only). With the source alone, a packet from a
-// reused source port to a new destination joined the flow of the first destination and
-// was never routed again: it inherited that flow's outbound (direct, block, DNS), which
-// could send traffic meant for the VPN directly, outside it. Each destination now gets its
-// own flow and its own routing decision; replies from other addresses of the same remote
-// side still come back through the flow (reply source taken from the packet).
+// Modified by Luch from Xray-core cb0b20e proxy/tun/udp_fullcone.go. Upstream binds a UDP
+// flow to the source alone: a packet from a reused source port to a new destination joins
+// the first destination's flow and is never routed again, so it inherits that flow's
+// outbound (direct, block, DNS) and can leave outside the VPN. Here, when a route function
+// is set (SetUDPRoute, luch-core), a packet to a new destination joins an existing flow of
+// the same source only if routing sends that destination the same way (same outbound, same
+// routing generation); otherwise it opens a flow of its own, routed on its own. Within one
+// route the flow stays shared, so full-cone NAT holds: one outbound session (one external
+// port) for every destination of a local port, and replies from addresses the program has
+// not written to yet still come back. Without a route function: upstream behaviour.
 
 package tun
 
@@ -28,6 +31,8 @@ type udpConnectionHandler struct {
 	sync.RWMutex
 
 	udpConns map[flowKey]*udpConn
+	// bySrc: the flows of each local source (several only when routes differ)
+	bySrc map[net.Destination][]*udpConn
 	// closed is set by closeAll; a packet that arrives after it opens no flow
 	closed bool
 
@@ -38,6 +43,7 @@ type udpConnectionHandler struct {
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
 	handler := &udpConnectionHandler{
 		udpConns:         make(map[flowKey]*udpConn),
+		bySrc:            make(map[net.Destination][]*udpConn),
 		handleConnection: handleConnection,
 		writePacket:      writePacket,
 	}
@@ -49,8 +55,7 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 type flowKey struct{ src, dst net.Destination }
 
 // HandlePacket handles UDP packets coming from tun, to forward to the dispatcher.
-// A flow is bound to source AND destination, so every destination is routed on its own
-// (Luch); replies may still come from other remote addresses (see WriteMultiBuffer).
+// Full-cone within one route: see the note at the top of the file (Luch).
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
 	key := flowKey{src: src, dst: dst}
@@ -76,10 +81,21 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 	}
 	conn, found = u.udpConns[key]
 	if !found {
-		conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
+		route, gen, routed := udpRouteOf(src, dst)
+		for _, c := range u.bySrc[src] {
+			if !routed || (c.route == route && c.gen == gen) {
+				conn = c
+				break
+			}
+		}
+		if conn != nil {
+			conn.keys = append(conn.keys, key)
+		} else {
+			conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst, route: route, gen: gen, keys: []flowKey{key}}
+			u.bySrc[src] = append(u.bySrc[src], conn)
+			go u.handleConnection(conn, dst)
+		}
 		u.udpConns[key] = conn
-
-		go u.handleConnection(conn, dst)
 	}
 
 	// queue the packet for the reader of the connection, or discard it
@@ -96,10 +112,11 @@ func (u *udpConnectionHandler) closeAll() {
 	u.Lock()
 	u.closed = true
 	conns := make([]*udpConn, 0, len(u.udpConns))
-	for _, c := range u.udpConns {
-		conns = append(conns, c)
+	for _, list := range u.bySrc {
+		conns = append(conns, list...)
 	}
 	u.udpConns = make(map[flowKey]*udpConn)
+	u.bySrc = make(map[net.Destination][]*udpConn)
 	u.Unlock()
 	for _, c := range conns {
 		c.queue.close()
@@ -108,11 +125,24 @@ func (u *udpConnectionHandler) closeAll() {
 
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
-	// Close runs twice per flow; a newer conn may already own this key.
-	key := flowKey{src: conn.src, dst: conn.dst}
-	if u.udpConns[key] == conn {
-		delete(u.udpConns, key)
-		conn.queue.close()
+	// Close runs twice per flow; a newer conn may already own a key.
+	for _, key := range conn.keys {
+		if u.udpConns[key] == conn {
+			delete(u.udpConns, key)
+		}
+	}
+	list := u.bySrc[conn.src]
+	for i, c := range list {
+		if c == conn {
+			list = append(list[:i:i], list[i+1:]...)
+			conn.queue.close()
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(u.bySrc, conn.src)
+	} else {
+		u.bySrc[conn.src] = list
 	}
 	u.Unlock()
 }
@@ -124,6 +154,11 @@ type udpConn struct {
 	queue *packetQueue
 	src   net.Destination
 	dst   net.Destination
+	// route and gen: where routing sent this flow when it opened (Luch, see SetUDPRoute)
+	route string
+	gen   uint64
+	// keys: the destinations whose packets this flow carries
+	keys []flowKey
 }
 
 func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {

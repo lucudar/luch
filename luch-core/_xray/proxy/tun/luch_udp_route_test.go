@@ -2,7 +2,7 @@
 // If a copy of the MPL was not distributed with this file, You can obtain one at
 // https://mozilla.org/MPL/2.0/.
 //
-// Luch test for the change in udp_fullcone.go (flows keyed by source and destination).
+// Luch tests for the change in udp_fullcone.go (route-aware full-cone UDP flows).
 
 package tun
 
@@ -15,64 +15,158 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-// One source port, two destinations (as a reused socket, DHT, WebRTC, a game): each
-// destination must open its own flow, i.e. be dispatched (and routed) on its own. Before
-// the change the second destination joined the first flow and took its route: a packet
-// meant for the VPN could leave through "direct" chosen for the first destination.
-func TestLuchUDPNewDestinationIsRoutedAgain(t *testing.T) {
-	var mu sync.Mutex
-	dispatched := map[net.Destination]int{}
-	got := map[net.Destination][]string{}
-	handler := newUdpConnectionHandler(func(conn net.Conn, dest net.Destination) {
-		mu.Lock()
-		dispatched[dest]++
-		mu.Unlock()
+type flowRecorder struct {
+	mu         sync.Mutex
+	dispatched map[net.Destination]int      // first destination of each flow -> flows opened
+	got        map[net.Destination][]string // first destination of the flow -> packets it carried
+	conns      []net.Conn
+}
+
+func newRecorder() (*flowRecorder, *udpConnectionHandler) {
+	r := &flowRecorder{dispatched: map[net.Destination]int{}, got: map[net.Destination][]string{}}
+	h := newUdpConnectionHandler(func(conn net.Conn, dest net.Destination) {
+		r.mu.Lock()
+		r.dispatched[dest]++
+		r.conns = append(r.conns, conn)
+		r.mu.Unlock()
 		b := make([]byte, 2048)
 		for {
 			n, err := conn.Read(b)
 			if err != nil {
 				return
 			}
-			mu.Lock()
-			got[dest] = append(got[dest], string(b[:n]))
-			mu.Unlock()
+			r.mu.Lock()
+			r.got[dest] = append(r.got[dest], string(b[:n]))
+			r.mu.Unlock()
 		}
 	}, func(data []byte, src net.Destination, dst net.Destination) error { return nil })
-	defer handler.closeAll()
-	src := net.UDPDestination(net.IPAddress([]byte{172, 19, 0, 1}), 50000)
-	direct := net.UDPDestination(net.IPAddress([]byte{77, 88, 8, 8}), 443) // e.g. routed direct
-	viaVPN := net.UDPDestination(net.IPAddress([]byte{1, 1, 1, 1}), 443)   // e.g. routed to the server
-	handler.HandlePacket(src, direct, buf.FromBytes([]byte("a1")))
-	handler.HandlePacket(src, viaVPN, buf.FromBytes([]byte("b1")))
-	handler.HandlePacket(src, direct, buf.FromBytes([]byte("a2")))
+	return r, h
+}
+
+func (r *flowRecorder) wait(t *testing.T, packets int) {
+	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		mu.Lock()
-		ok := len(got[direct]) == 2 && len(got[viaVPN]) == 1
-		mu.Unlock()
-		if ok {
-			break
+		r.mu.Lock()
+		n := 0
+		for _, v := range r.got {
+			n += len(v)
 		}
-		time.Sleep(10 * time.Millisecond)
+		r.mu.Unlock()
+		if n >= packets {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if dispatched[direct] != 1 || dispatched[viaVPN] != 1 {
-		t.Fatalf("dispatches per destination: %v (want one each)", dispatched)
+	t.Fatalf("not all %d packets arrived: %v", packets, r.got)
+}
+
+func udp(a, b, c, d byte, port net.Port) net.Destination {
+	return net.UDPDestination(net.IPAddress([]byte{a, b, c, d}), port)
+}
+
+var (
+	tunSrc  = udp(172, 19, 0, 1, 50000)
+	stun1   = udp(203, 0, 113, 10, 3478) // through the VPN
+	stun2   = udp(203, 0, 113, 11, 3478) // through the VPN
+	ruSite  = udp(77, 88, 8, 8, 443)     // direct
+	tunDNS  = udp(172, 19, 0, 2, 53)     // to the DNS outbound
+	routeOf = func(src, dst net.Destination) string {
+		switch dst {
+		case ruSite:
+			return "direct"
+		case tunDNS:
+			return "luch-dns-out"
+		}
+		return "proxy"
 	}
-	if len(got[direct]) != 2 || got[direct][0] != "a1" || got[direct][1] != "a2" || len(got[viaVPN]) != 1 || got[viaVPN][0] != "b1" {
-		t.Fatalf("packets per flow: %v", got)
+)
+
+// Same route: one flow (one outbound session, one external port) for every destination of
+// the local port; full-cone NAT for games, voice, STUN.
+func TestLuchUDPSameRouteSharesOneFlow(t *testing.T) {
+	SetUDPRoute(routeOf)
+	defer SetUDPRoute(nil)
+	r, h := newRecorder()
+	defer h.closeAll()
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("s1")))
+	h.HandlePacket(tunSrc, stun2, buf.FromBytes([]byte("s2")))
+	r.wait(t, 2)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.conns) != 1 || r.dispatched[stun1] != 1 || len(r.got[stun1]) != 2 {
+		t.Fatalf("want one shared flow, got dispatches %v packets %v", r.dispatched, r.got)
 	}
 }
 
-// Replies from another address of the remote side still reach the local socket (the reply
-// source comes from the packet, not from the flow).
+// Different routes from one local port: direct -> proxy and proxy -> DNS each get a flow
+// of their own (upstream sent them along the first flow's route: a leak past the VPN, or
+// DNS sent to the server).
+func TestLuchUDPDifferentRouteGetsOwnFlow(t *testing.T) {
+	SetUDPRoute(routeOf)
+	defer SetUDPRoute(nil)
+	r, h := newRecorder()
+	defer h.closeAll()
+	h.HandlePacket(tunSrc, ruSite, buf.FromBytes([]byte("ru")))
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("vpn")))
+	h.HandlePacket(tunSrc, tunDNS, buf.FromBytes([]byte("dns")))
+	h.HandlePacket(tunSrc, ruSite, buf.FromBytes([]byte("ru2")))
+	r.wait(t, 4)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dispatched[ruSite] != 1 || r.dispatched[stun1] != 1 || r.dispatched[tunDNS] != 1 || len(r.conns) != 3 {
+		t.Fatalf("want one flow per route, got %v", r.dispatched)
+	}
+	if len(r.got[ruSite]) != 2 || len(r.got[stun1]) != 1 || len(r.got[tunDNS]) != 1 {
+		t.Fatalf("packets per flow: %v", r.got)
+	}
+}
+
+// Upstream behaviour without a route function (the leak this fixes): everything from the
+// port joins the first flow.
+func TestLuchUDPWithoutRouteIsUpstream(t *testing.T) {
+	SetUDPRoute(nil)
+	r, h := newRecorder()
+	defer h.closeAll()
+	h.HandlePacket(tunSrc, ruSite, buf.FromBytes([]byte("ru")))
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("vpn")))
+	r.wait(t, 2)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.conns) != 1 || len(r.got[ruSite]) != 2 {
+		t.Fatalf("upstream behaviour changed: %v", r.got)
+	}
+}
+
+// After a routing change (new generation) a new destination does not join a flow opened
+// under the old rules, even with the same route name.
+func TestLuchUDPNewGenerationNewFlow(t *testing.T) {
+	SetUDPRoute(routeOf)
+	defer SetUDPRoute(nil)
+	r, h := newRecorder()
+	defer h.closeAll()
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("a")))
+	NextUDPGeneration()
+	h.HandlePacket(tunSrc, stun2, buf.FromBytes([]byte("b")))
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("a2"))) // the open flow keeps its destination
+	r.wait(t, 3)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.conns) != 2 || len(r.got[stun1]) != 2 || len(r.got[stun2]) != 1 {
+		t.Fatalf("got %v", r.got)
+	}
+}
+
+// Replies from an address the program has not written to come back to the local socket
+// (reply source taken from the packet): the second half of full-cone NAT.
 func TestLuchUDPReplyFromOtherAddress(t *testing.T) {
+	SetUDPRoute(routeOf)
+	defer SetUDPRoute(nil)
 	type sent struct{ src, dst net.Destination }
 	var mu sync.Mutex
 	var out []sent
 	ready := make(chan net.Conn, 1)
-	handler := newUdpConnectionHandler(func(conn net.Conn, dest net.Destination) {
+	h := newUdpConnectionHandler(func(conn net.Conn, dest net.Destination) {
 		ready <- conn
 		b := make([]byte, 2048)
 		for {
@@ -86,11 +180,9 @@ func TestLuchUDPReplyFromOtherAddress(t *testing.T) {
 		mu.Unlock()
 		return nil
 	})
-	defer handler.closeAll()
-	src := net.UDPDestination(net.IPAddress([]byte{172, 19, 0, 1}), 50001)
-	dst := net.UDPDestination(net.IPAddress([]byte{1, 1, 1, 1}), 3478)
-	other := net.UDPDestination(net.IPAddress([]byte{1, 0, 0, 1}), 3479)
-	handler.HandlePacket(src, dst, buf.FromBytes([]byte("stun")))
+	defer h.closeAll()
+	third := udp(203, 0, 113, 12, 3479)
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("stun")))
 	var conn net.Conn
 	select {
 	case conn = <-ready:
@@ -98,13 +190,41 @@ func TestLuchUDPReplyFromOtherAddress(t *testing.T) {
 		t.Fatal("no flow")
 	}
 	b := buf.FromBytes([]byte("reply"))
-	b.UDP = &other
+	b.UDP = &third
 	if err := conn.(buf.Writer).WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(out) != 1 || out[0].src != other || out[0].dst != src {
+	if len(out) != 1 || out[0].src != third || out[0].dst != tunSrc {
 		t.Fatalf("reply written as %+v", out)
+	}
+}
+
+// A finished flow frees every destination it carried; the next packet opens a new one.
+func TestLuchUDPFinishedFlowFreesKeys(t *testing.T) {
+	SetUDPRoute(routeOf)
+	defer SetUDPRoute(nil)
+	r, h := newRecorder()
+	defer h.closeAll()
+	h.HandlePacket(tunSrc, stun1, buf.FromBytes([]byte("a")))
+	h.HandlePacket(tunSrc, stun2, buf.FromBytes([]byte("b")))
+	r.wait(t, 2)
+	r.mu.Lock()
+	c := r.conns[0]
+	r.mu.Unlock()
+	c.Close()
+	h.RLock()
+	n, m := len(h.udpConns), len(h.bySrc)
+	h.RUnlock()
+	if n != 0 || m != 0 {
+		t.Fatalf("keys left after the flow finished: %d, sources %d", n, m)
+	}
+	h.HandlePacket(tunSrc, stun2, buf.FromBytes([]byte("c")))
+	r.wait(t, 3)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.conns) != 2 {
+		t.Fatalf("no new flow after the old one finished: %d", len(r.conns))
 	}
 }
