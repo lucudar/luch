@@ -16,8 +16,8 @@ type luchStatser interface {
 }
 
 // luchWatch runs for every connection and acts only while it is carried by luch-core.
-// Another network (NetworkID changed to another known network) or a wake from sleep (the
-// wall clock moved far more than the monotonic clock between two ticks) starts a new
+// Another network (NetworkID changed to another known network) or a wake from sleep (see
+// wakeDetector) starts a new
 // generation of connections in luch-core: its outbounds are renewed, so nothing waits on
 // connections of the old network, while the TUN adapter, DNS, our filters and the process
 // stay. Routing-table noise (the same network, or "unknown" for a moment) does nothing.
@@ -27,16 +27,18 @@ func (a *App) luchWatch(c *connection) {
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	lastNet := a.opt.NetworkID()
-	last := time.Now()
-	var lastRenew, lastStats time.Time
-	lastStats = last
+	susp, ok := suspendedClock()
+	wake := newWakeDetector(time.Now(), susp, ok)
+	var lastRenew time.Time
+	lastStats := time.Now()
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
-		case now := <-t.C:
-			wall, mono := now.Round(0).Sub(last.Round(0)), now.Sub(last)
-			last = now
+		case <-t.C:
+			// time.Now, not the tick's time: a tick can be stale or stand for dropped ones.
+			susp, ok := suspendedClock()
+			woke := wake.observe(time.Now(), susp, ok, tick)
 			c.mu.Lock()
 			inst := c.inst
 			c.mu.Unlock()
@@ -45,7 +47,7 @@ func (a *App) luchWatch(c *connection) {
 				continue
 			}
 			why := ""
-			if wall-mono > 20*time.Second || mono > 12*tick {
+			if woke {
 				why = "компьютер проснулся"
 			}
 			if id := a.opt.NetworkID(); knownNet(id) {
@@ -94,4 +96,29 @@ func (a *App) coreHealth(c *connection) string {
 		return ""
 	}
 	return st.String()
+}
+
+// wakeDetector tells a wake from sleep between two looks. Go's monotonic clock counts time
+// asleep on Windows (golang/go#35482) but not on Linux, and the wall clock can be set by
+// hand, so it uses the system's own count of time suspended where there is one
+// (suspendedClock: Windows interrupt time minus unbiased interrupt time, Linux
+// CLOCK_BOOTTIME minus CLOCK_MONOTONIC), and besides a jump of the wall clock past the
+// monotonic one and a gap far longer than the tick (the process was not run).
+type wakeDetector struct {
+	last time.Time
+	susp time.Duration
+	ok   bool
+}
+
+const wakeMin = 20 * time.Second
+
+func newWakeDetector(now time.Time, susp time.Duration, ok bool) *wakeDetector {
+	return &wakeDetector{last: now, susp: susp, ok: ok}
+}
+
+func (w *wakeDetector) observe(now time.Time, susp time.Duration, ok bool, tick time.Duration) bool {
+	wall, mono := now.Round(0).Sub(w.last.Round(0)), now.Sub(w.last)
+	slept := ok && w.ok && susp-w.susp > wakeMin
+	w.last, w.susp, w.ok = now, susp, ok
+	return slept || wall-mono > wakeMin || mono > 12*tick
 }
