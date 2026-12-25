@@ -8,34 +8,45 @@ permissions:
 jobs:
   exp:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.0"
-          cache: false
-      - name: wintun.dll from Xray v26.12.22
+      - name: xray.exe and wintun.dll v26.12.22
         run: |
           $ErrorActionPreference = 'Stop'
           Invoke-WebRequest https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip -OutFile x.zip
           Expand-Archive x.zip -DestinationPath x -Force
           New-Item -ItemType Directory -Force exp | Out-Null
-          Copy-Item x/wintun.dll exp/
+          Copy-Item x/wintun.dll, x/xray.exe exp/
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Build luch-core.exe (as windows-check does)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location luch-core
+          go run ./tools/prepare
+          go build -trimpath -ldflags "-s -w" -o ../exp/luch-core.exe .
+          Pop-Location
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Build
         run: |
           Push-Location tools/wintunexp
           go build -o ../../exp/wintunexp.exe .
           Pop-Location
-      - name: Run
-        timeout-minutes: 20
+      - name: Real cores
+        timeout-minutes: 15
         run: |
-          ./exp/wintunexp.exe -rounds 4 2>&1 | Tee-Object -FilePath exp/out.jsonl
+          ./exp/wintunexp.exe -rounds 5 -xray "$PWD/exp/xray.exe" -luch "$PWD/exp/luch-core.exe" 2>&1 | Tee-Object -FilePath exp/bins.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: wintunexp
-          path: exp/out.jsonl
+          path: exp/*.jsonl

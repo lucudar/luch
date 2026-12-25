@@ -235,7 +235,13 @@ func main() {
 	noflush := flag.Bool("noflush", false, "")
 	random := flag.Bool("random", false, "")
 	rounds := flag.Int("rounds", 4, "")
+	xrayBin := flag.String("xray", "", "xray.exe: compare the real cores instead")
+	luchBin := flag.String("luch", "", "luch-core.exe")
 	flag.Parse()
+	if *xrayBin != "" {
+		binExperiment(*xrayBin, *luchBin, *rounds)
+		return
+	}
 	if *isChild {
 		child(!*noflush, *random)
 		return
