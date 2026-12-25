@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -16,6 +18,35 @@ func TestCmpQuantile(t *testing.T) {
 	}
 	if v[0] != 9 || !math.IsNaN(cmpQuantile(nil, .5)) {
 		t.Fatal("mutated input or invalid empty quantile")
+	}
+}
+
+func TestCmpRecoveryAndSummary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "samples.jsonl")
+	sample := "{\"step\":\"soak\",\"slot\":1,\"engine\":\"xray\",\"values\":{\"latency_ms\":3}}\n"
+	if err := os.WriteFile(path, []byte(sample+"{\"slot\":"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmpRecover(path); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if string(b) != sample {
+		t.Fatalf("bad recovery %q", b)
+	}
+	out := path + ".txt"
+	if err := cmpSummary(path, out); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(out)
+	if !strings.Contains(string(b), "slot1:xray | 3.000 | 3.000 | 3.000 | 3.000 | 1") {
+		t.Fatalf("wrong summary: %s", b)
+	}
+	if err := os.WriteFile(path, []byte("broken\n"+sample), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmpRecover(path); err == nil {
+		t.Fatal("must not discard complete corrupt rows")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -278,6 +279,30 @@ func (r cmpRun) on(h *harness, f *cmpFixture, op string, srv *testServer, action
 	prev := h.onCount()
 	mark := srv.logSize()
 	t := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := make(chan time.Time, 1)
+	go func() {
+		tr := f.net.transport(false)
+		defer tr.CloseIdleConnections()
+		cl := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+		for ctx.Err() == nil {
+			req, _ := http.NewRequestWithContext(ctx, "GET", f.net.baseS+"/s", nil)
+			resp, e := cl.Do(req)
+			if e == nil {
+				resp.Body.Close()
+				if resp.StatusCode == 204 && srv.sawAfter(mark, reauthTarget+":443") {
+					first <- time.Now()
+					return
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}()
 	err := action()
 	if err != nil {
 		r.put(op, nil, err, &before, nil)
@@ -288,10 +313,19 @@ func (r cmpRun) on(h *harness, f *cmpFixture, op string, srv *testServer, action
 	if !expect(ok, "status on "+op, "engine %s slot %d: %+v", r.engine, r.slot, h.app.GetStatus()) {
 		return false
 	}
-	// Probe success is timed from the click, including status-on probe overhead.
-	_, err = f.net.ttfb()
+	// The concurrent request loop starts at the click, including any pre-on
+	// availability; require the selected server's access log, not just a reply.
+	var firstAt time.Time
+	select {
+	case firstAt = <-first:
+	case <-time.After(20 * time.Second):
+		err = fmt.Errorf("no HTTPS success on selected server")
+	}
 	after := cmpID(r.servers)
-	m := map[string]float64{"on_ms": ms(probe.at.Sub(t)), "https_ms": ms(time.Since(t))}
+	m := map[string]float64{"on_ms": ms(probe.at.Sub(t))}
+	if !firstAt.IsZero() {
+		m["https_ms"] = ms(firstAt.Sub(t))
+	}
 	if !expect(err == nil, "local HTTPS "+op, "%v", err) {
 		r.put(op, m, err, &before, &after)
 		return false
@@ -390,9 +424,9 @@ func (r cmpRun) change(h *harness, f *cmpFixture, op string, srv *testServer, ac
 	udpDone := make(chan struct{})
 	udpStop := make(chan struct{})
 	go func() { defer close(udpDone); sent, lost, udpErr = cmpUDP(udpStop) }()
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	ok := r.on(h, f, op, srv, action)
-	time.Sleep(time.Second)
+	time.Sleep(500 * time.Millisecond)
 	close(udpStop)
 	<-udpDone
 	m := map[string]float64{"udp_sent": float64(sent), "udp_lost": float64(lost)}
@@ -532,6 +566,9 @@ func corecmpStep() {
 	if es == nil {
 		return
 	}
+	if err := cmpRecover(filepath.Join(*outDir, "corecmp.jsonl")); err != nil {
+		panic(err)
+	}
 	if !expect(*cmpRounds >= 5, "round count", "minimum five per slot") || !expect(*cmpDownload >= 2*time.Second, "download duration", "%s", *cmpDownload) {
 		return
 	}
@@ -581,7 +618,7 @@ func corecmpStep() {
 					if i%2 == 1 {
 						s, srv = a, f.a
 					}
-					if !r.on(h, f, "endurance_switch", srv, func() error { return h.app.Connect(s.ID) }) {
+					if !r.change(h, f, "endurance_switch", srv, func() error { return h.app.Connect(s.ID) }) {
 						h.close()
 						leak.close()
 						return

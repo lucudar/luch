@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,40 @@ import (
 	"strings"
 	"time"
 )
+
+// cmpRecover repairs only a torn final record before appending to a resumed run.
+// Never silently discard a complete corrupt line or corruption in the middle.
+func cmpRecover(path string) error {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || len(b) == 0 {
+		return err
+	}
+	if b[len(b)-1] != '\n' {
+		start := bytes.LastIndexByte(b, '\n') + 1
+		var sample cmpSample
+		if json.Unmarshal(b[start:], &sample) != nil {
+			b = b[:start]
+		} else {
+			b = append(b, '\n')
+		}
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			return err
+		}
+	}
+	for _, line := range bytes.Split(bytes.TrimSuffix(b, []byte{'\n'}), []byte{'\n'}) {
+		if len(line) == 0 {
+			continue
+		}
+		var sample cmpSample
+		if err := json.Unmarshal(line, &sample); err != nil {
+			return fmt.Errorf("corrupt measurement evidence: %w", err)
+		}
+	}
+	return nil
+}
 
 // cmpSample is append-only evidence. Slot distinguishes an xray/xray validation
 // from a real xray/luch comparison; Engine is requested, ProcessNames is observed.

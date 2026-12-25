@@ -124,6 +124,9 @@ func soakStep() {
 	if es == nil {
 		return
 	}
+	if err := cmpRecover(filepath.Join(*outDir, "soak.jsonl")); err != nil {
+		panic(err)
+	}
 	if !expect(*soakDuration > 0 && *soakDuration <= 150*time.Minute, "soak duration", "PER-slot duration %s (maximum 150m)", *soakDuration) {
 		return
 	}
