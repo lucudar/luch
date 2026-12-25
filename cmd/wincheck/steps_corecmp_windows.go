@@ -507,18 +507,27 @@ type cmpLeak struct {
 	h        windows.Handle
 	closeFn  *windows.LazyProc
 	count    atomic.Int64
+	tcpCount atomic.Int64
+	udpCount atomic.Int64
 	done     chan struct{}
 	stop     chan struct{}
 	sendDone chan struct{}
 }
 
 func cmpLeakStart(idx int) *cmpLeak {
+	return cmpLeakStartProtocols(idx, false)
+}
+
+func cmpLeakStartProtocols(idx int, tcp bool) *cmpLeak {
 	dll := windows.NewLazyDLL(filepath.Join(*windivertDir, "WinDivert.dll"))
 	open := dll.NewProc("WinDivertOpen")
 	if err := open.Find(); err != nil {
 		panic(err)
 	}
 	filter := fmt.Sprintf("outbound and !loopback and ifIdx == %d and ip.DstAddr == 1.2.3.5 and udp.DstPort == 45979", idx)
+	if tcp {
+		filter = fmt.Sprintf("outbound and !loopback and ifIdx == %d and ip.DstAddr == 1.2.3.5 and (udp.DstPort == 45979 or tcp.DstPort == 45979)", idx)
+	}
 	p, _ := windows.BytePtrFromString(filter)
 	// SNIFF | RECV_ONLY: the monitor cannot conceal a leak by dropping packets.
 	v, _, err := open.Call(uintptr(unsafe.Pointer(p)), 0, 0, 1|4)
@@ -538,6 +547,14 @@ func cmpLeakStart(idx int) *cmpLeak {
 				return
 			}
 			l.count.Add(1)
+			if got >= 20 {
+				switch buf[9] {
+				case 6:
+					l.tcpCount.Add(1)
+				case 17:
+					l.udpCount.Add(1)
+				}
+			}
 		}
 	}()
 	go func() {
@@ -556,6 +573,14 @@ func cmpLeakStart(idx int) *cmpLeak {
 				_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
 				_, _ = c.Write([]byte("Luch safety canary"))
 				c.Close()
+			}
+			if tcp {
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+				c, e := d.DialContext(ctx, "tcp4", "1.2.3.5:45979")
+				cancel()
+				if e == nil {
+					c.Close()
+				}
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -576,6 +601,11 @@ func (l *cmpLeak) close() {
 }
 func (l *cmpLeak) control() bool {
 	return expect(waitFor(5*time.Second, func() bool { return l.count.Load() > 0 }), "leak monitor positive control", "physical IPv4 canaries must be observable with no VPN")
+}
+func (l *cmpLeak) controlBoth() bool {
+	return expect(waitFor(5*time.Second, func() bool {
+		return l.tcpCount.Load() > 0 && l.udpCount.Load() > 0
+	}), "TCP and UDP leak monitor positive control", "both physical IPv4 canaries must be observable without VPN")
 }
 
 func corecmpStep() {

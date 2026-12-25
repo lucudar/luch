@@ -8,13 +8,17 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "bench (existing base/head), corecmp, or soak"
+        description: "bench (existing base/head), kspaths, corecmp, or soak"
         required: false
         default: "bench"
       engines:
         description: "Comparison slots: xray luch (real), xray xray (harness validation)"
         required: false
         default: "xray luch"
+      kspaths_base:
+        description: "kspaths only: same harness against cf3dd18 before the all-paths guard fix"
+        required: false
+        default: "false"
       soak_minutes:
         description: "Soak duration PER slot; four alternating blocks, maximum 150"
         required: false
@@ -53,6 +57,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Optional fixed kspaths baseline (same harness)
+        if: ${{ github.event.inputs.steps == 'kspaths' && github.event.inputs.kspaths_base == 'true' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git rev-parse HEAD | Out-File "$env:RUNNER_TEMP/harness-sha.txt"
+          Copy-Item -Recurse cmd/wincheck "$env:RUNNER_TEMP/kspaths-harness"
+          git checkout --detach cf3dd18
+          if ($LASTEXITCODE -ne 0) { throw "baseline checkout failed" }
+          Remove-Item -Recurse -Force cmd/wincheck
+          Copy-Item -Recurse "$env:RUNNER_TEMP/kspaths-harness" cmd/wincheck
 
       - uses: actions/setup-go@v5
         with:
@@ -128,14 +143,14 @@ jobs:
           $g | Sort-Object impair, server, mode, metric, label | Format-Table -AutoSize | Out-String -Width 300 | Tee-Object -FilePath bench-out/summary.txt
 
       - name: Optional persistent core toolchain
-        if: ${{ (github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak') && hashFiles('luch-core/go.mod') != '' }}
+        if: ${{ (github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' || github.event.inputs.steps == 'kspaths') && hashFiles('luch-core/go.mod') != '' }}
         uses: actions/setup-go@v5
         with:
           go-version: "1.27.5"
           cache: false
 
       - name: Build persistent core if present
-        if: ${{ github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' }}
+        if: ${{ github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' || github.event.inputs.steps == 'kspaths' }}
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path luch-core) {
@@ -150,7 +165,7 @@ jobs:
           }
 
       - name: Build comparison harness
-        if: ${{ github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' }}
+        if: ${{ github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' || github.event.inputs.steps == 'kspaths' }}
         run: |
           go build -trimpath -o wincheck-head.exe ./cmd/wincheck
           if ($LASTEXITCODE -ne 0) { throw "wincheck build failed" }
@@ -158,7 +173,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "harness unit tests failed" }
 
       - name: Real Windows core comparison or soak
-        if: ${{ github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' }}
+        if: ${{ github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' || github.event.inputs.steps == 'kspaths' }}
         timeout-minutes: 315
         env:
           CMP_STEP: ${{ github.event.inputs.steps }}
@@ -167,20 +182,23 @@ jobs:
           CMP_SOAK: ${{ github.event.inputs.soak_minutes }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:CMP_STEP -notin @("corecmp", "soak")) { throw "invalid comparison step" }
+          if ($env:CMP_STEP -notin @("corecmp", "soak", "kspaths")) { throw "invalid comparison step" }
           if ($env:CMP_ENGINES -notmatch '^(xray|luch) (xray|luch)$') { throw "expected exactly two engines" }
           $minutes = [int]$env:CMP_SOAK
           if ($minutes -lt 1 -or $minutes -gt 150) { throw "soak_minutes must be 1..150 per engine" }
           $rounds = [Math]::Max(5, [int]$env:CMP_ROUNDS)
           New-Item -ItemType Directory -Force wincheck-out | Out-Null
           git rev-parse HEAD | Out-File wincheck-out/source-sha.txt
+          if (Test-Path "$env:RUNNER_TEMP/harness-sha.txt") {
+            Copy-Item "$env:RUNNER_TEMP/harness-sha.txt" wincheck-out/
+          }
           ./wincheck-head.exe -step $env:CMP_STEP -engines "$env:CMP_ENGINES" -cmp-rounds $rounds -soak "$($minutes)m" -core "$PWD/core" -windivert "$PWD/windivert" -out wincheck-out -deadline 310m
           $code = $LASTEXITCODE
           ./wincheck-head.exe -step cleanup -core "$PWD/core" -out wincheck-out -deadline 120s
           if ($code -ne 0) { throw "comparison harness exited $code" }
 
       - name: Publish comparison tables
-        if: ${{ always() && (github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak') }}
+        if: ${{ always() && (github.event.inputs.steps == 'corecmp' || github.event.inputs.steps == 'soak' || github.event.inputs.steps == 'kspaths') }}
         run: |
           Get-ChildItem wincheck-out/*summary.txt, wincheck-out/*operations.txt, wincheck-out/soak-table.txt -ErrorAction SilentlyContinue | ForEach-Object {
             "### $($_.Name)" | Out-File -Append $env:GITHUB_STEP_SUMMARY

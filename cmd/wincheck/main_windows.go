@@ -20,10 +20,11 @@ import (
 
 	"luch/internal/app"
 	"luch/internal/model"
+	"luch/internal/prober"
 )
 
 var (
-	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|tunbusy|dnsreauth|tunreauth|fwapp|tunmtu|udpcone|corecmp|soak|window|cleanup|marker")
+	step     = flag.String("step", "", "schtasks|proxy|tun-xray|tun-singbox|hysteria|dnsname|tunbusy|dnsreauth|tunreauth|fwapp|tunmtu|udpcone|kspaths|corecmp|soak|window|cleanup|marker")
 	coreDir  = flag.String("core", "", "folder with xray.exe, wintun.dll, sing-box.exe used by the client")
 	outDir   = flag.String("out", "wincheck-out", "logs and results")
 	exePath  = flag.String("exe", "", "Luch.exe (window step)")
@@ -142,6 +143,8 @@ func main() {
 			benchStep()
 		case "corecmp":
 			corecmpStep()
+		case "kspaths":
+			ksPathsStep()
 		case "soak":
 			soakStep()
 		case "hysteria":
@@ -192,6 +195,9 @@ type harness struct {
 	ons []onProbe
 	// logHook, when set, sees every engine log line (bench: timings from the log).
 	logHook func(t time.Time, line string)
+	// statusHook snapshots safety counters at the actual status event, before
+	// waitOn polling can include packets from a later, stable proxy interval.
+	statusHook func(model.Status)
 	// close shuts the engine down and removes its data folder (also run at cleanup).
 	close func()
 }
@@ -211,6 +217,7 @@ type onProbe struct {
 	adapter bool
 	local   string
 	err     error
+	proxy   bool
 }
 
 // probeOn is called inside the engine's status event, before the engine goes on.
@@ -248,6 +255,9 @@ func (h *harness) checkOnOrder(when string) {
 	h.mu.Unlock()
 	bad := []string{}
 	for i, p := range ons {
+		if p.proxy {
+			continue
+		}
 		if !p.adapter || p.err != nil || !inTunNet(p.local) {
 			bad = append(bad, fmt.Sprintf("#%d at %s: adapter %v, local %q, %v", i+1, p.at.Format("15:04:05.000"), p.adapter, p.local, p.err))
 		}
@@ -276,8 +286,16 @@ func newHarness(mode string, killSwitch bool) *harness {
 		}
 		return cfg, err
 	}
+	var probe prober.Options
+	if *step == "kspaths" {
+		// Automatic selection must use the same local fixture, not a remote
+		// download service whose reachability would confound guard tests.
+		probe = prober.Options{URL: "http://" + reauthTarget + "/dl",
+			Timeout: 8 * time.Second, SlowKbps: 1, SlowFirstByteMs: 30000}
+	}
 	a, err := app.New(app.Options{
 		DataDir: dir, CoreDir: *coreDir, Deps: deps,
+		Probe: probe,
 		Emit: func(ev string, data any) {
 			switch v := data.(type) {
 			case model.Status:
@@ -287,10 +305,14 @@ func newHarness(mode string, killSwitch bool) *harness {
 					prev = h.statuses[n-1].State
 				}
 				h.statuses = append(h.statuses, v)
+				mode, hook := h.mode, h.statusHook
 				h.mu.Unlock()
+				if hook != nil && prev != v.State {
+					hook(v)
+				}
 				if v.State == model.StateOn && prev != model.StateOn {
-					p := onProbe{at: time.Now()}
-					if h.mode == "tun" {
+					p := onProbe{at: time.Now(), proxy: mode != "tun"}
+					if mode == "tun" {
 						p = probeOn()
 						logf("status on: adapter %v, new connection from %q %v", p.adapter, p.local, p.err)
 					}

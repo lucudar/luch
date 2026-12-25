@@ -1,0 +1,185 @@
+//go:build windows
+
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+
+	"luch/internal/model"
+)
+
+// ksPathsStep exercises public App operations with real Windows filters.
+// Stable proxy mode intentionally does not capture arbitrary UDP or clients
+// that ignore the system proxy. Its raw canaries are information, not failures.
+func ksPathsStep() {
+	if !expect(isAdmin(), "elevated", "real Windows kill-switch paths") {
+		return
+	}
+	engines := cmpEngines()
+	if engines == nil {
+		return
+	}
+	defer cmpWriteSummary()
+	for slot, engine := range engines {
+		f := cmpFixtures()
+		stopFixture := func() {
+			for _, srv := range []*testServer{f.a, f.b} {
+				_ = srv.cmd.Process.Kill()
+				_ = srv.cmd.Wait()
+			}
+		}
+		r := cmpRun{slot: slot + 1, round: 1, engine: engine, ks: true, servers: f.servers}
+		leak := cmpLeakStartProtocols(f.idx, true)
+		if !leak.controlBoth() {
+			leak.close()
+			return
+		}
+		h, a, b := f.harness(engine, true)
+		if !r.on(h, f, "connect", f.a, func() error { return h.app.Connect(a.ID) }) {
+			leak.close()
+			h.close()
+			stopFixture()
+			continue
+		}
+		time.Sleep(300 * time.Millisecond)
+		type counters struct{ tcp, udp int64 }
+		read := func() counters { return counters{leak.tcpCount.Load(), leak.udpCount.Load()} }
+		ons := make(chan counters, 32)
+		h.mu.Lock()
+		h.statusHook = func(s model.Status) {
+			if s.State == model.StateOn {
+				ons <- read()
+			}
+		}
+		h.mu.Unlock()
+		last := read()
+		protected := func(op string, action func() error, wantOn bool, expectedFailure bool) {
+			for len(ons) > 0 {
+				<-ons
+			}
+			before := last
+			start := time.Now()
+			err := action()
+			if expectedFailure {
+				expect(err != nil && h.app.GetStatus().State == model.StateError,
+					op+" fails closed", "error=%v status=%+v", err, h.app.GetStatus())
+				// Keep sending canaries after failure, not only during Connect.
+				time.Sleep(1500 * time.Millisecond)
+			} else if !expect(err == nil, op+" action", "%v", err) {
+				wantOn = false
+			}
+			after := read()
+			if wantOn && err == nil {
+				select {
+				case after = <-ons:
+				case <-time.After(60 * time.Second):
+					fail(op+" on event", "no fresh on event: %+v", h.app.GetStatus())
+				}
+			} else if !expectedFailure {
+				time.Sleep(1500 * time.Millisecond)
+				after = read()
+			}
+			tcp, udp := after.tcp-before.tcp, after.udp-before.udp
+			last = after
+			r.put(op, map[string]float64{"tcp_physical_packets": float64(tcp),
+				"udp_physical_packets": float64(udp), "elapsed_ms": ms(time.Since(start))}, err, nil, nil)
+			expect(tcp == 0 && udp == 0, op+" no physical canaries",
+				"engine=%s TCP=%d UDP=%d", engine, tcp, udp)
+		}
+		protected("manual_to_auto", func() error { return h.app.Connect("") }, true, false)
+		protected("auto_to_manual", func() error { return h.app.Connect(b.ID) }, true, false)
+		kill := func() error {
+			pids, _ := cmpPIDs(f.servers)
+			if len(pids) == 0 {
+				return fmt.Errorf("no client core process to kill")
+			}
+			for _, id := range pids {
+				p, err := os.FindProcess(int(id))
+				if err != nil {
+					return err
+				}
+				if err := p.Kill(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		protected("tun_core_killed", kill, false, false)
+		protected("click_after_core_exit", func() error { return h.app.Connect(a.ID) }, true, false)
+		setMode := func(mode string) error {
+			h.mu.Lock()
+			h.mode = mode
+			h.mu.Unlock()
+			s := h.app.GetSettings()
+			s.Mode = mode
+			return h.app.SaveSettings(s)
+		}
+		protected("tun_to_proxy_transition", func() error { return setMode("proxy") }, true, false)
+		// Read the actual Windows proxy, rather than constructing one from the
+		// harness's last config; confirm local HTTPS reaches a selected peer.
+		proxyHTTPS := func(wantSuccess bool) {
+			cur := readProxy()
+			n := f.net
+			n.proxy = proxyFrom(cur.Server)
+			markA, markB := f.a.logSize(), f.b.logSize()
+			if !expect(cur.Enable != 0 && n.proxy != nil, "system proxy installed", "%+v", cur) {
+				return
+			}
+			tr := n.transport(false)
+			defer tr.CloseIdleConnections()
+			cl := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+			resp, err := cl.Get(n.baseS + "/s")
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if wantSuccess {
+				expect(err == nil && resp != nil && resp.StatusCode == 204 &&
+					waitFor(3*time.Second, func() bool {
+						return f.a.sawAfter(markA, reauthTarget+":443") || f.b.sawAfter(markB, reauthTarget+":443")
+					}), "HTTPS follows system proxy", "%v", err)
+			} else {
+				expect(err != nil && !f.a.sawAfter(markA, reauthTarget+":443") &&
+					!f.b.sawAfter(markB, reauthTarget+":443"),
+					"dead proxy fails closed for proxy-aware HTTPS", "%v", err)
+			}
+		}
+		proxyHTTPS(true)
+		info := func(op string) {
+			before := read()
+			time.Sleep(time.Second)
+			after := read()
+			r.put(op, map[string]float64{"tcp_physical_packets": float64(after.tcp - before.tcp),
+				"udp_physical_packets": float64(after.udp - before.udp)}, nil, nil, nil)
+			logf("INFO %s: stable system proxy does not capture arbitrary UDP or proxy-ignoring TCP (same contract as 0.3.4)", op)
+		}
+		info("stable_proxy_raw_canaries_info")
+		err := kill()
+		expect(err == nil, "kill proxy core", "%v", err)
+		// Do not wait for automatic restart. The installed system proxy must
+		// fail rather than silently fall back to direct traffic.
+		proxyHTTPS(false)
+		info("dead_proxy_raw_canaries_info")
+		last = read() // Stable proxy raw bypass is outside the TUN contract.
+		protected("proxy_to_tun_transition", func() error { return setMode("tun") }, true, false)
+		// Stop a separate peer only now, so auto selection above has two live
+		// candidates. Killing the client is not a stopped-remote test.
+		_ = f.b.cmd.Process.Kill()
+		_ = f.b.cmd.Wait()
+		protected("stopped_server", func() error { return h.app.Connect(b.ID) }, false, true)
+		protected("recover_A", func() error { return h.app.Connect(a.ID) }, true, false)
+		h.checkOnOrder(fmt.Sprintf("kspaths slot %d engine %s", slot+1, engine))
+		before := read()
+		err = h.app.Disconnect()
+		expect(err == nil, "explicit disconnect", "%v", err)
+		expect(waitFor(5*time.Second, func() bool {
+			c := read()
+			return c.tcp > before.tcp && c.udp > before.udp
+		}), "disconnect releases TCP and UDP", "physical canaries resume only after Disconnect")
+		leak.close()
+		h.close()
+		stopFixture()
+	}
+}
