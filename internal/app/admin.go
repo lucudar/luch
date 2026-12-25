@@ -38,5 +38,6 @@ func (a *App) coreApps() []string {
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	return []string{filepath.Join(a.opt.CoreDir, "xray"+ext), filepath.Join(a.opt.CoreDir, "sing-box"+ext)}
+	// luch-core.exe is permitted whether or not it is used: one list for every engine.
+	return []string{filepath.Join(a.opt.CoreDir, "xray"+ext), filepath.Join(a.opt.CoreDir, "sing-box"+ext), filepath.Join(a.opt.CoreDir, "luch-core"+ext)}
 }

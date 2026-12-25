@@ -299,12 +299,28 @@ func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
 	t.Fatalf("timeout waiting for: %s", what)
 }
 
-func TestEndToEndFreezeAndAutoSwitch(t *testing.T) {
+func TestEndToEndFreezeAndAutoSwitch(t *testing.T) { endToEndFreeze(t, "") }
+
+// The same on luch-core (LUCH_CORE_BIN): the automatic switch is applied in place (the same
+// process), a crash still restarts the core with the network closed by the kill switch.
+func TestEndToEndFreezeAndAutoSwitchLuchCore(t *testing.T) {
+	if os.Getenv("LUCH_CORE_BIN") == "" {
+		t.Skip("LUCH_CORE_BIN not set")
+	}
+	endToEndFreeze(t, "luch")
+}
+
+func endToEndFreeze(t *testing.T, engine string) {
 	bin := os.Getenv("XRAY_BIN")
 	if bin == "" {
 		t.Skip("XRAY_BIN not set: end-to-end test needs xray v26.12.22")
 	}
 	bin, _ = filepath.Abs(bin)
+	var luchOpt *core.Luch
+	if engine == "luch" {
+		lbin, _ := filepath.Abs(os.Getenv("LUCH_CORE_BIN"))
+		luchOpt = &core.Luch{Dir: filepath.Dir(lbin)}
+	}
 	dir := t.TempDir()
 
 	// Test payload: any URL a server receives goes to this blob server (redirect), so the
@@ -400,6 +416,7 @@ func TestEndToEndFreezeAndAutoSwitch(t *testing.T) {
 			return nil, tun.ErrNeedSetup
 		},
 		IsAdmin: func() bool { return false },
+		Luch:    luchOpt,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -468,6 +485,7 @@ func TestEndToEndFreezeAndAutoSwitch(t *testing.T) {
 		t.Fatalf("restart as admin without a relauncher: %v", err)
 	}
 	st.Mode = "proxy"
+	st.Engine = engine
 	a.mu.Lock()
 	a.st.Settings = st
 	a.mu.Unlock()
@@ -518,6 +536,12 @@ func TestEndToEndFreezeAndAutoSwitch(t *testing.T) {
 		"outbounds": []any{freedomTo(blobAddr)}}, "server-BC")
 	waitPort(t, portB)
 	waitPort(t, portC)
+	c.mu.Lock()
+	instA := c.inst
+	c.mu.Unlock()
+	if _, hot := instA.(core.Applier); hot != (engine == "luch") {
+		t.Fatalf("engine %q runs %T", engine, instA)
+	}
 	frz.frozen.Store(true)
 	freezeAt := time.Now()
 
@@ -549,6 +573,12 @@ func TestEndToEndFreezeAndAutoSwitch(t *testing.T) {
 		t.Fatalf("C should work (it was the same-family fallback), got %+v", pc)
 	}
 	t.Logf("switched to B in %s; A: %s (%d bytes: %s); C: %s", took, pa.State, pa.Bytes, pa.Reason, pc.State)
+	c.mu.Lock()
+	sameCore := c.inst == instA
+	c.mu.Unlock()
+	if engine == "luch" && !sameCore {
+		t.Fatal("luch-core: the automatic switch started a new core process")
+	}
 
 	beforeA := frz.down.Load()
 	n, err = fetchVia(c, testURL, 10*time.Second)

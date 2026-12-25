@@ -109,6 +109,8 @@ type Options struct {
 	// UIReadyFile, when set (Windows check only), gets a line once the window's page has
 	// called GetStatus: proof that WebView2, the page and the Go bindings work together.
 	UIReadyFile string
+	// Luch is luch-core (Settings.Engine "luch"); default core/luch-core[.exe].
+	Luch *core.Luch
 }
 
 // App is the Wails service.
@@ -162,6 +164,9 @@ func New(o Options) (*App, error) {
 	}
 	if o.SingBox == nil {
 		o.SingBox = &core.SingBox{Dir: o.CoreDir}
+	}
+	if o.Luch == nil {
+		o.Luch = &core.Luch{Dir: o.CoreDir}
 	}
 	if o.Monitor == 0 {
 		o.Monitor = 3 * time.Minute
