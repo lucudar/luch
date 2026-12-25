@@ -71,6 +71,32 @@ type cmpIdentity struct {
 	PIDs    []uint32 `json:"pids"`
 }
 
+// WinDivert timestamps and QueryPerformanceCounter share one clock. Classify
+// by packet capture time, not by when a receiver goroutine drains its queue.
+type cmpCanary struct {
+	QPC      int64 `json:"qpc"`
+	Protocol byte  `json:"protocol"`
+}
+
+func cmpCanaryWindow(samples []cmpCanary, start, end int64) (tcp, udp int64) {
+	for _, sample := range samples {
+		if sample.QPC < start || sample.QPC >= end {
+			continue
+		}
+		switch sample.Protocol {
+		case 6:
+			tcp++
+		case 17:
+			udp++
+		}
+	}
+	return
+}
+
+func cmpMillisecondQPC(qpc, frequency int64, wall time.Time) int64 {
+	return qpc - int64(wall.Nanosecond()%int(time.Millisecond))*frequency/int64(time.Second)
+}
+
 func cmpQuantile(v []float64, p float64) float64 {
 	if len(v) == 0 {
 		return math.NaN()

@@ -19,9 +19,14 @@ gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
 
 # Real comparison, after integrating the persistent core on this branch.
 gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
+  -f steps=kspaths -f engines="xray luch"
+# Same harness on the fixed pre-all-paths-guard baseline (expected red).
+gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
+  -f steps=kspaths -f engines="xray luch" -f kspaths_base=true
+gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
   -f steps=corecmp -f engines="xray luch" -f rounds=5
 gh workflow run windows-bench.yml --repo lucudar/luch --ref feat/corecmp \
-  -f steps=soak -f engines="xray luch" -f soak_minutes=100
+  -f steps=soak -f engines="xray luch" -f soak_minutes=150
 ```
 
 Artifacts are named `bench-<run-id>`; comparison files live in `wincheck-out`
@@ -40,6 +45,47 @@ is a clean build skip, **not proof that the luch engine ran**. Inspect observed
 `process_names`, not just requested `engine`.
 
 ## Measurements
+
+`kspaths` exercises manual/automatic selection, client termination and another
+server click, TUN -> system proxy -> TUN, a stopped remote peer, recovery and
+explicit Disconnect. Its monitor adds physical IPv4 TCP SYN canaries to the UDP
+canaries. Both must pass an off-VPN positive control before the test and after
+Disconnect. Each TUN operation and the failed-peer interval are strict safety
+checks. Transition cutoffs snapshot the Windows QPC
+clock in the actual status-on callback, not a later polling observation.
+`kspaths-canaries.jsonl` retains WinDivert's kernel capture timestamps, and
+operation rows retain half-open QPC measurement windows. A queued packet captured
+before the proxy-to-TUN click is not a transition leak; every packet captured
+inside a strict protected window remains a failure. A short receive-queue drain precedes
+classification. Both core executables are temporarily held aside for dead-core
+tests, preventing the watchdog from restarting or falling back to the other
+engine before the requested click; the running fixture peers are unaffected.
+
+The owner's mode-transition contract distinguishes the start of proxy -> TUN
+from an already protected TUN session: until the explicit filters-first log
+marker, arbitrary raw TCP/UDP still have stable-proxy semantics and are counted
+in `proxy_to_tun_before_Block_info`. The marker is mandatory; its absence is a
+failure. From its millisecond (inclusive, conservatively rounded down on the
+QPC clock) through Disconnect, raw canaries must be zero. No other protected
+path gets this allowance. The raw kernel timestamps, marker boundary and QPC
+frequency remain in the artifact, including every pre-Block packet.
+
+Proxy-aware HTTPS is stricter throughout the **whole** mode transition,
+including before Block: a background client re-reads the installed Windows
+system proxy for each request. A read-only physical-interface WinDivert filter
+for the fixture HTTPS destination must see zero physical HTTPS packets; it
+detects a setting-removal/direct-fallback gap even if no HTTP response arrives.
+
+Stable system proxy mode deliberately does not capture raw UDP or applications
+ignoring the proxy. Those canaries are separate **information** samples, on both
+engines and the baseline. The harness reads the installed Windows proxy and
+requires HTTPS to traverse it and reach a fixture peer; after killing the proxy
+core this proxy-aware request must fail without reaching either peer. It does
+not claim arbitrary raw-packet protection in stable proxy mode.
+
+`kspaths_base=true` checks out the fixed `cf3dd18` engine/core code on the runner
+but overlays this branch's identical `cmd/wincheck`; artifacts retain both source
+and harness SHAs. This input affects only `steps=kspaths`.
 
 `corecmp` runs five or more rounds per slot, alternating slots each round. Each
 round covers kill switch off and on; a fresh harness/session is intentional.

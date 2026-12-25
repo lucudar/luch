@@ -10,6 +10,33 @@ import (
 	"time"
 )
 
+func TestCmpCanaryWindowUsesCaptureTime(t *testing.T) {
+	// Receiver arrival order may differ from packet capture order. A queued
+	// stable-proxy packet before the click must not become a TUN leak, while
+	// packets genuinely captured after the click must remain failures.
+	samples := []cmpCanary{{99, 6}, {101, 17}, {100, 6}, {120, 17}, {119, 6}, {110, 1}}
+	tcp, udp := cmpCanaryWindow(samples, 100, 120)
+	if tcp != 2 || udp != 1 {
+		t.Fatalf("got TCP=%d UDP=%d", tcp, udp)
+	}
+	tcp, udp = cmpCanaryWindow(samples, 120, 121)
+	if tcp != 0 || udp != 1 {
+		t.Fatalf("half-open neighboring window: TCP=%d UDP=%d", tcp, udp)
+	}
+}
+
+func TestCmpMarkerMillisecondIsStrict(t *testing.T) {
+	// Marker received 0.75ms into a wall-clock millisecond, QPC at 10MHz.
+	boundary := cmpMillisecondQPC(100000, 10000000, time.Unix(0, 123750000))
+	if boundary != 92500 {
+		t.Fatal(boundary)
+	}
+	tcp, udp := cmpCanaryWindow([]cmpCanary{{92499, 6}, {92500, 17}, {99999, 6}}, boundary, 110000)
+	if tcp != 1 || udp != 1 {
+		t.Fatalf("same-ms packets must be strict: TCP=%d UDP=%d", tcp, udp)
+	}
+}
+
 func TestCmpQuantile(t *testing.T) {
 	v := []float64{9, 1, 5, 3}
 	if got := cmpQuantile(v, .5); got != 4 {
