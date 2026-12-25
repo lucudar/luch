@@ -1,8 +1,6 @@
 package session
 
 import (
-	"runtime"
-	"os"
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
@@ -10,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"

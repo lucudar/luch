@@ -28,6 +28,7 @@ import (
 	ob "github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/core"
 )
@@ -85,6 +86,8 @@ func Start(cfg []byte, assetDir string) (*Session, error) {
 		_ = inst.Close()
 		return nil, err
 	}
+	// The TUN has its address now: per-app rules must see it as this computer's.
+	xnet.ResetLocalIPCache()
 	return &Session{inst: inst, cur: p}, nil
 }
 
@@ -182,6 +185,7 @@ func (s *Session) Apply(cfg []byte, assetDir string) (Result, error) {
 	}
 	res.Took = time.Since(t0)
 	s.cur = next
+	xnet.ResetLocalIPCache()
 	go closeAll(append(old, gone...))
 	return res, nil
 }
