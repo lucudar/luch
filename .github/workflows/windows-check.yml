@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       steps:
-        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth window"
+        description: "Steps to run (space separated): schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu window"
         required: false
-        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth window"
+        default: "schtasks proxy tun-xray tun-singbox hysteria dnsname tunbusy dnsreauth tunreauth fwapp tunmtu window"
 
 permissions:
   contents: read
@@ -133,6 +133,18 @@ jobs:
         timeout-minutes: 6
         continue-on-error: true
         run: ./wincheck.exe -step tunreauth -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+
+      - name: Windows Firewall per-app block holds through the TUN (Xray, sing-box; kill switch off/on)
+        if: always() && contains(github.event.inputs.steps, 'fwapp')
+        timeout-minutes: 6
+        continue-on-error: true
+        run: ./wincheck.exe -step fwapp -core "$PWD/app/core" -out wincheck-out -deadline 300s; exit $LASTEXITCODE
+
+      - name: UDP 1200-8000 bytes and download through TUN, MTU 1500 vs 9000 (VLESS, Hysteria 2)
+        if: always() && contains(github.event.inputs.steps, 'tunmtu')
+        timeout-minutes: 7
+        continue-on-error: true
+        run: ./wincheck.exe -step tunmtu -core "$PWD/app/core" -out wincheck-out -deadline 360s; exit $LASTEXITCODE
 
       - name: WebView2 window
         if: always() && contains(github.event.inputs.steps, 'window')

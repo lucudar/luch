@@ -133,6 +133,16 @@ func startReauthSources(ip netip.Addr) (tcpPort, udpPort int, err error) {
 		return 0, 0, err
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
+	mux.HandleFunc("/bulk", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		chunk := make([]byte, 256<<10)
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
 	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		f, _ := w.(http.Flusher)
@@ -162,7 +172,7 @@ func startReauthSources(ip netip.Addr) (tcpPort, udpPort int, err error) {
 	}
 	atCleanup(func() { _ = uc.Close() })
 	go func() {
-		b := make([]byte, 2048)
+		b := make([]byte, 65535)
 		for {
 			n, from, err := uc.ReadFromUDP(b)
 			if err != nil {
