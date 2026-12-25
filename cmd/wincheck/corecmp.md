@@ -33,7 +33,8 @@ gh run download RUN_ID --repo lucudar/luch --dir evidence/RUN_ID
 
 The source SHA is saved alongside samples. `-engine xray|luch` applies to every
 ordinary wincheck harness. `-engines "xray luch"` sets the two comparison slots.
-The workflow conditionally builds `luch-core/` with Go 1.27.5 if present, and
+The workflow conditionally runs `go run ./tools/prepare` and builds `luch-core/`
+with Go 1.27.5 if present, and
 places `luch-core.exe` in the same downloaded core directory. An absent directory
 is a clean build skip, **not proof that the luch engine ran**. Inspect observed
 `process_names`, not just requested `engine`.

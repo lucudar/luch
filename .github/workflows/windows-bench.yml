@@ -140,6 +140,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if (Test-Path luch-core) {
             Push-Location luch-core
+            go run ./tools/prepare
+            if ($LASTEXITCODE -ne 0) { throw "luch-core prepare failed" }
             go build -trimpath -o ../core/luch-core.exe .
             if ($LASTEXITCODE -ne 0) { throw "luch-core build failed" }
             Pop-Location
