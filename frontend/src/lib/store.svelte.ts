@@ -65,6 +65,8 @@ class AppState {
   cores = $state.raw<CoreInfo[]>([]);
   probing = $state(false);
   busy = $state<Record<string, boolean>>({});
+  reportPath = $state('');
+  reportProgress = $state('');
   toasts = $state<Toast[]>([]);
   systemDark = $state(false);
   readonly mock = isMock;

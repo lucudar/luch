@@ -87,8 +87,10 @@ func (a *App) GetStatus() model.Status {
 
 func (a *App) setStatus(f func(s *model.Status)) {
 	a.mu.Lock()
+	before := a.status
 	f(&a.status)
 	s := a.status
+	a.reportStatusLocked(before, s)
 	a.mu.Unlock()
 	a.opt.Emit(EventStatus, s)
 }
@@ -140,6 +142,7 @@ func (a *App) step(state, code, text string) {
 			s.Error = ""
 		}
 	})
+	a.reportHistory.stage(time.Now(), code, a.redact.Redact(text))
 }
 
 // pendingConnect is a Connect in progress. A Connect to another server and Disconnect

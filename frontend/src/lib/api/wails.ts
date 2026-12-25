@@ -12,7 +12,7 @@ const methods = [
   'AddSubscription', 'UpdateSubscription', 'RemoveSubscription', 'ListSubscriptions', 'ListServers',
   'ImportText', 'Connect', 'Disconnect', 'GetStatus', 'ProbeAll', 'GetSettings', 'SaveSettings',
   'ListProfiles', 'ImportProfile', 'ListProcesses', 'CoreVersion', 'UpdateCore', 'GetLogs',
-  'ExportDiagnostics', 'GetProbes',
+  'ExportDiagnostics', 'GetReportProgress', 'RevealFile', 'GetProbes',
   'IsAdmin', 'RestartAsAdmin', 'ProbeServer', 'CheckSites', 'GetUsage', 'ImportImage', 'ConfirmImport', 'CoreVersions',
 ] as const;
 

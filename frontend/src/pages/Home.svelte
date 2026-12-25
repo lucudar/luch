@@ -7,6 +7,7 @@
   import Icon from '../lib/ui/Icon.svelte';
   import Flag from '../lib/ui/Flag.svelte';
   import Onboarding from './Onboarding.svelte';
+  import ReportButton from '../lib/ReportButton.svelte';
 
   let now = $state(Date.now() / 1000);
   const timer = setInterval(() => (now = Date.now() / 1000), 1000);
@@ -82,6 +83,7 @@
   <Onboarding />
 {:else}
 <div class="home" data-state={s} class:failed class:blocked>
+  {#if s === 'error'}<ReportButton compact />{/if}
   {#if blocked}
     <section class="banner" role="alert">
       <span class="b-ic"><Icon name="lock" size={20} /></span>
