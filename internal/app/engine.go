@@ -265,6 +265,7 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 	// Not reusable (another mode, TUN <-> proxy): the old connection goes, but with the
 	// kill switch on its closed filters (or the system proxy at its dead port) are held
 	// until the new connection has closed the network its own way (releaseHeld).
+	pre := a.preCloseForTun(ctx, serverID)
 	a.replaceLocked()
 
 	a.mu.Lock()
@@ -303,11 +304,21 @@ func (a *App) connectAttempt(p *pendingConnect, ctx context.Context, cancel cont
 		*s = model.Status{State: model.StateConnecting, Step: StepSub, UpTotal: s.UpTotal, DownTotal: s.DownTotal, NetBlocked: heldNow}
 	})
 
+	if c.mode != "tun" && pre.done && pre.elev != nil {
+		_ = pre.elev.Close() // the mode changed again meanwhile: not needed
+		pre = preTun{}
+	}
 	if c.mode == "tun" {
 		c.bindIface = prober.DefaultInterface(tunName())
-		a.warmServers(ctx, serverID)
-		tn := a.chooseTun()
-		elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes()})
+		var elev tun.Elevated
+		var err error
+		if pre.done {
+			elev, err = pre.elev, pre.err
+		} else {
+			a.warmServers(ctx, serverID)
+			tn := a.chooseTun()
+			elev, err = a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes()})
+		}
 		if errors.Is(err, tun.ErrNeedAdmin) {
 			// Not an error: a question to the person (restart as administrator).
 			cancel()
@@ -1767,4 +1778,40 @@ func readLimited(r io.Reader, n int64) ([]byte, error) {
 		return nil, errors.New("слишком большой ответ")
 	}
 	return b, nil
+}
+
+// preTun is the elevated session preCloseForTun opened (and closed) before the previous
+// connection went; done=false: none was opened, the TUN path opens its own.
+type preTun struct {
+	done bool
+	elev tun.Elevated
+	err  error
+}
+
+// preCloseForTun: proxy -> TUN with the kill switch on. In proxy mode only the system
+// proxy (at the old core's port) holds programs that follow it; programs that ignore it are
+// not held. So the new TUN session's own filters close the network before the proxy-mode
+// connection goes, not after it (windows-check kspaths saw a TCP and a UDP packet leave in
+// that gap). The server's address is looked up first, while the network is still open for
+// Luch itself. Must hold connectMu.
+func (a *App) preCloseForTun(ctx context.Context, serverID string) preTun {
+	a.mu.Lock()
+	old := a.conn
+	mode, ks := a.st.Settings.Mode, a.st.Settings.KillSwitch
+	a.mu.Unlock()
+	if old == nil || old.mode != "proxy" || mode != "tun" || !ks {
+		return preTun{}
+	}
+	a.warmServers(ctx, serverID)
+	tn := a.chooseTun()
+	elev, err := a.opt.OpenElevated(ctx, tun.Options{Apps: a.coreApps(), TunName: tunName(), TunLocal: tn.prefixes()})
+	if err != nil {
+		return preTun{done: true, err: err}
+	}
+	if err := elev.Guard().Block(); err != nil {
+		_ = elev.Close()
+		return preTun{done: true, err: fmt.Errorf("kill switch: не удалось закрыть сеть вне туннеля: %w", err)}
+	}
+	a.logf("app", "kill switch: фильтры TUN закрыли сеть до отключения режима прокси")
+	return preTun{done: true, elev: elev}
 }
